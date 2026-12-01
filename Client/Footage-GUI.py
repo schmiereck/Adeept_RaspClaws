@@ -6,6 +6,12 @@ import time
 import sys
 from ip_utils import get_ip_address
 
+# GUI.py captures this process through a pipe. On Windows that pipe uses
+# cp1252, so a Unicode mark in a print would kill the video window.
+for _stream in (sys.stdout, sys.stderr):
+	if hasattr(_stream, "reconfigure"):
+		_stream.reconfigure(errors="replace")
+
 # Import IP address from IP.txt
 ip_adr = get_ip_address()
 print(f"Connecting to video stream @ {ip_adr}:5555")
@@ -33,27 +39,27 @@ for attempt in range(max_retries):
 
 		# Test if connection works by polling
 		if footage_socket.poll(timeout=500):  # Wait 500ms for first message
-			print("✓ Connected to video stream, first frame available")
+			print("OK Connected to video stream, first frame available")
 			connected = True
 			break
 		else:
-			print("⚠ Connected but no frames yet, continuing...")
+			print("WARN Connected but no frames yet, continuing...")
 			connected = True
 			break
 
 	except Exception as e:
-		print(f"✗ Connection attempt {attempt + 1} failed: {e}")
+		print(f"FAIL Connection attempt {attempt + 1} failed: {e}")
 		if attempt < max_retries - 1:
 			delay = retry_delays[attempt]
 			print(f"   Retrying in {delay}s...")
 			time.sleep(delay)
 		else:
-			print(f"✗ Failed to connect after {max_retries} attempts (~45s)")
+			print(f"FAIL Failed to connect after {max_retries} attempts (~45s)")
 			print("   This is usually caused by:")
 			print("   - SSH tunnel not ready yet (try starting GUI again)")
 			print("   - Server video stream not running")
 			print("   - Port 5555 blocked by firewall")
-			print("   → Exiting video window. Main GUI will continue to work.")
+			print("   -> Exiting video window. Main GUI will continue to work.")
 			sys.exit(1)
 
 if connected:
@@ -81,19 +87,19 @@ try:
 				cv2.imshow("Stream", source)
 				cv2.waitKey(1)
 			else:
-				print("⚠ Timeout waiting for video frame")
+				print("WARN Timeout waiting for video frame")
 		except zmq.error.Again:
-			print("⚠ No message available (ZMQ Again)")
+			print("WARN No message available (ZMQ Again)")
 			time.sleep(0.1)
 		except Exception as e:
-			print(f"✗ Error in video receive loop: {e}")
+			print(f"FAIL Error in video receive loop: {e}")
 			import traceback
 			traceback.print_exc()
 			time.sleep(0.1)
 except KeyboardInterrupt:
-	print("\n✓ Video stream stopped by user")
+	print("\nOK Video stream stopped by user")
 finally:
 	cv2.destroyAllWindows()
 	footage_socket.close()
 	context.term()
-	print("✓ Cleanup complete")
+	print("OK Cleanup complete")
