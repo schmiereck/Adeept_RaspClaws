@@ -980,6 +980,18 @@ def look_home():
     Up_Down_input = CAMERA_UP_DOWN_DEFAULT
 
 
+def restore_head():
+    """Turn the head servos back on at the last commanded pan and tilt.
+
+    Standby sets every channel duty cycle to 0, but it keeps
+    Left_Right_input and Up_Down_input. Wakeup must restore those values.
+    look_home() stays reserved for an explicit home command.
+    """
+    pwm.channels[12].duty_cycle = _pulse_to_duty_cycle(Left_Right_input)
+    pwm.channels[13].duty_cycle = _pulse_to_duty_cycle(Up_Down_input)
+    print(f"[restore_head] Keeping L/R={Left_Right_input}, U/D={Up_Down_input}")
+
+
 def relesae():
     for i in range(16):
         pwm.channels[i].duty_cycle = 0
@@ -1015,6 +1027,17 @@ DPI = 15
 new_frame = 0
 direction_command = MOVE_NO
 turn_command = MOVE_NO
+
+# Strafe is a short zigzag: turn, one forward step, turn back, one backward step.
+STRAFE_TURN_CYCLES = 2
+STRAFE_DRIVE_CYCLES = 1
+_strafe_segment = 0
+_strafe_cycle_count = 0
+_unwind_steps = 0
+_STRAFE_ORDER = {
+    CMD_STRAFE_LEFT: ('TL', 'F', 'TR', 'B'),
+    CMD_STRAFE_RIGHT: ('TR', 'F', 'TL', 'B'),
+}
 movement_speed_min = 10
 movement_speed_max = 80
 movement_speed = 35 # Default movement speed (10-80 range)
@@ -1088,9 +1111,9 @@ def move_thread():
     Performs one small increment of the walk cycle per call, creating smooth,
     continuous movement.
     """
-    global gait_phase, direction_command, turn_command, movement_speed_max, movement_speed, steadyMode, abort_current_movement, _last_command, _last_speed_sign, _steps_since_change, _direction_changed, _stop_counter
+    global gait_phase, direction_command, turn_command, movement_speed_max, movement_speed, steadyMode, abort_current_movement, _last_command, _last_speed_sign, _steps_since_change, _direction_changed, _stop_counter, _strafe_segment, _strafe_cycle_count, _unwind_steps
 
-    if steadyMode:
+    if steadyMode and _unwind_steps <= 0:
         steady_X()
         steady()
         return
@@ -1111,30 +1134,45 @@ def move_thread():
 
         return # IMPORTANT: return here to prevent further movement
 
+    # Snapshot the command this step actually walks. A stop can switch to the
+    # return turn while this call is already past the speed choice.
+    active_turn = turn_command
+    active_direction = direction_command
+
     # Determine speed and direction for each side
     speed_left = 0
     speed_right = 0
     movement_active = True
 
-    if direction_command == CMD_FORWARD:
-        if turn_command == MOVE_NO:  # Forward
+    if active_direction == CMD_FORWARD:
+        if active_turn == MOVE_NO:  # Forward
             speed_left = -movement_speed
             speed_right = -movement_speed
-        elif turn_command == CMD_FORWARD_LEFT_ARC:
+        elif active_turn == CMD_FORWARD_LEFT_ARC:
             speed_left = -movement_speed * (1 - arc_factor)
             speed_right = -movement_speed
-        elif turn_command == CMD_FORWARD_RIGHT_ARC:
+        elif active_turn == CMD_FORWARD_RIGHT_ARC:
             speed_left = -movement_speed
             speed_right = -movement_speed * (1 - arc_factor)
-    elif direction_command == CMD_BACKWARD:  # Backward
-        speed_left = movement_speed
-        speed_right = movement_speed
-    elif turn_command == CMD_LEFT:  # Turn Left on the spot
+    elif active_direction == CMD_BACKWARD:
+        if active_turn == CMD_BACKWARD_LEFT_ARC:
+            # Left side backs up faster, so the nose yaws left.
+            speed_left = movement_speed
+            speed_right = movement_speed * (1 - arc_factor)
+        elif active_turn == CMD_BACKWARD_RIGHT_ARC:
+            speed_left = movement_speed * (1 - arc_factor)
+            speed_right = movement_speed
+        else:
+            speed_left = movement_speed
+            speed_right = movement_speed
+    elif active_turn == CMD_LEFT:  # Turn Left on the spot
         speed_left = movement_speed
         speed_right = -movement_speed
-    elif turn_command == CMD_RIGHT:  # Turn Right on the spot
+    elif active_turn == CMD_RIGHT:  # Turn Right on the spot
         speed_left = -movement_speed
         speed_right = movement_speed
+    elif active_turn in _STRAFE_ORDER:
+        speed_left, speed_right = _strafe_wheel_speeds(active_turn)
     else:
         movement_active = False
 
@@ -1204,9 +1242,12 @@ def move_thread():
     # --- Continuous Movement Core Logic ---
 
     # 1. Advance the gait phase for the next small step
+    unwinding_now = _unwind_steps > 0 and active_turn in (CMD_LEFT, CMD_RIGHT)
     gait_phase += 1.0 / CYCLE_STEPS
     if gait_phase > 1.0:
         gait_phase -= 1.0
+        if active_turn in _STRAFE_ORDER:
+            _advance_strafe_segment(active_turn)
 
     # 2. Calculate target positions for all legs based on the current phase
     target_positions = calculate_target_positions(gait_phase, speed_left, speed_right)
@@ -1239,6 +1280,14 @@ def move_thread():
 
         # Apply the new calculated position to the leg\'s servos
         apply_leg_position(leg, new_horizontal_pos, vertical_pos)
+
+    if unwinding_now:
+        _unwind_steps -= 1
+        if _unwind_steps <= 0:
+            _unwind_steps = 0
+            turn_command = MOVE_NO
+            direction_command = MOVE_NO
+            print("[strafe] heading restored")
 
 
 def _calculate_gait_phase(phase, speed):
@@ -1426,9 +1475,101 @@ rm.pause()
 
 # ==================== Command Input Processing ====================
 
+def _reset_strafe_progress():
+    """Start the next sidestep at the first arc."""
+    global _strafe_segment, _strafe_cycle_count
+    _strafe_segment = 0
+    _strafe_cycle_count = 0
+
+
+def _strafe_yaw_cycles():
+    """Signed turn cycles since this strafe started. Positive means the nose is left."""
+    if turn_command not in _STRAFE_ORDER:
+        return 0.0
+    order = _STRAFE_ORDER[turn_command]
+    yaw = 0.0
+    for index, name in enumerate(order):
+        if index < _strafe_segment:
+            progress = float(_segment_cycles(name))
+        elif index == _strafe_segment:
+            progress = _strafe_cycle_count + gait_phase
+            progress = min(progress, float(_segment_cycles(name)))
+        else:
+            break
+        if name == 'TL':
+            yaw += progress
+        elif name == 'TR':
+            yaw -= progress
+    return yaw
+
+
+def _unwind_strafe_heading():
+    """Turn back to the heading this strafe started from, then return."""
+    global _unwind_steps, turn_command, direction_command
+    yaw = _strafe_yaw_cycles()
+    steps = int(round(abs(yaw) * CYCLE_STEPS))
+    _reset_strafe_progress()
+    if steps < 2:
+        return
+    direction_command = MOVE_NO
+    turn_command = CMD_RIGHT if yaw > 0 else CMD_LEFT
+    _unwind_steps = steps
+    way = 'right' if yaw > 0 else 'left'
+    print(f"[strafe] unwind {steps} steps {way}, yaw={yaw:.2f} cycles")
+    rm.resume()
+    deadline = time.time() + steps * 0.05 + 2.0
+    while _unwind_steps > 0 and time.time() < deadline:
+        time.sleep(0.02)
+    if _unwind_steps > 0:
+        print(f"[strafe] unwind timed out, {_unwind_steps} steps left")
+        _unwind_steps = 0
+        turn_command = MOVE_NO
+        direction_command = MOVE_NO
+
+
+def _segment_cycles(name):
+    """How many gait cycles the current strafe piece lasts."""
+    if name in ('TL', 'TR'):
+        return STRAFE_TURN_CYCLES
+    return STRAFE_DRIVE_CYCLES
+
+
+def _strafe_wheel_speeds(command):
+    """Code speeds for the current piece. Negative speed drives that side forward."""
+    speed = movement_speed
+    inner = speed * (1 - arc_factor)
+    pieces = {
+        'FL': (-inner, -speed),
+        'FR': (-speed, -inner),
+        'BL': (speed, inner),
+        'BR': (inner, speed),
+        'TL': (speed, -speed),
+        'TR': (-speed, speed),
+        'F': (-speed, -speed),
+        'B': (speed, speed),
+    }
+    name = _STRAFE_ORDER[command][_strafe_segment]
+    return pieces[name]
+
+
+def _advance_strafe_segment(command):
+    """Count finished gait cycles and move to the next sidestep piece."""
+    global _strafe_segment, _strafe_cycle_count
+    name = _STRAFE_ORDER[command][_strafe_segment]
+    _strafe_cycle_count += 1
+    if _strafe_cycle_count < _segment_cycles(name):
+        return
+    _strafe_cycle_count = 0
+    _strafe_segment = (_strafe_segment + 1) % 4
+    name = _STRAFE_ORDER[command][_strafe_segment]
+    print(f"[strafe] next {name} ({_strafe_segment + 1}/4)")
+
+
 def set_direction_and_resume(direction, turn='no'):
     """Set direction command and resume robot movement"""
     global direction_command, turn_command
+    if turn != turn_command:
+        _reset_strafe_progress()
     direction_command = direction
     turn_command = turn
     rm.resume()
@@ -1437,6 +1578,8 @@ def set_direction_and_resume(direction, turn='no'):
 def set_turn_and_resume(turn):
     """Set turn command and resume robot movement"""
     global turn_command, direction_command
+    if turn != turn_command:
+        _reset_strafe_progress()
     direction_command = MOVE_NO # Ensure no conflicting forward/backward command
     turn_command = turn
     rm.resume()
@@ -1445,6 +1588,7 @@ def set_turn_and_resume(turn):
 def set_direction_and_pause(direction):
     """Set direction command and pause robot movement"""
     global direction_command, abort_current_movement, gait_phase, steadyMode, movement_speed
+    _unwind_strafe_heading()
     direction_command = direction
     # Set abort flag to immediately stop any ongoing movement cycle
     # The abort_current_movement flag is no longer directly used in move_thread for pausing,
@@ -1468,6 +1612,7 @@ def set_direction_and_pause(direction):
 def set_turn_and_pause():
     """Set turn to 'no' and pause robot movement"""
     global turn_command, direction_command, abort_current_movement, gait_phase, steadyMode, movement_speed
+    _unwind_strafe_heading()
     turn_command = MOVE_NO
     direction_command = MOVE_NO  # Also reset direction (user released all movement buttons)
     # Set abort flag to immediately stop any ongoing movement cycle
@@ -1498,8 +1643,12 @@ def handle_movement_command(command):
         'stand': lambda: set_direction_and_pause('stand'),
         'left': lambda: set_turn_and_resume('left'),
         'right': lambda: set_turn_and_resume('right'),
+        CMD_STRAFE_LEFT: lambda: set_turn_and_resume(CMD_STRAFE_LEFT),
+        CMD_STRAFE_RIGHT: lambda: set_turn_and_resume(CMD_STRAFE_RIGHT),
         CMD_FORWARD_LEFT_ARC: lambda: set_direction_and_resume(CMD_FORWARD, CMD_FORWARD_LEFT_ARC),
         CMD_FORWARD_RIGHT_ARC: lambda: set_direction_and_resume(CMD_FORWARD, CMD_FORWARD_RIGHT_ARC),
+        CMD_BACKWARD_LEFT_ARC: lambda: set_direction_and_resume(CMD_BACKWARD, CMD_BACKWARD_LEFT_ARC),
+        CMD_BACKWARD_RIGHT_ARC: lambda: set_direction_and_resume(CMD_BACKWARD, CMD_BACKWARD_RIGHT_ARC),
         'no': lambda: set_turn_and_pause(),
     }
 
@@ -1599,7 +1748,7 @@ def wakeup():
     # This is better than restoring old positions because servos may have been
     # moved manually during standby
     stand()  # Execute stand position immediately
-    look_home()  # Also reset head servos to home position
+    restore_head()  # Head keeps its last pan/tilt; home is a separate command
 
     # Reset to 'no' after stand is complete
     direction_command = MOVE_NO

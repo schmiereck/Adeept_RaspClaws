@@ -40,6 +40,7 @@ except Exception as e:
 
 # ==================== Global Variables ====================
 BUFSIZ = 1024  # Buffer size for socket communication
+BTN_FONT = ('Segoe UI', 8)
 
 ip_stu=1		#Shows connection status
 c_f_stu = 0
@@ -48,6 +49,10 @@ c_l_stu = 0
 c_r_stu = 0
 c_ls_stu= 0
 c_rs_stu= 0
+c_bla_stu = 0
+c_bra_stu = 0
+c_strafe_l_stu = 0
+c_strafe_r_stu = 0
 funcMode= 0
 steadyMode = 0
 TS_stu  = 0
@@ -165,9 +170,23 @@ def send_command(command):
 		# Socket is probably closed, ignore the error
 
 
+def _from_text_entry(event):
+	"""True while the user is typing in the IP field."""
+	return isinstance(getattr(event, 'widget', None), tk.Entry)
+
+
+def _key(callback):
+	"""Keyboard wrapper that leaves the IP field alone."""
+	def handler(event):
+		if _from_text_entry(event):
+			return
+		return callback(event)
+	return handler
+
+
 def send_movement_command(command, state_var_name, state_value=1):
 	"""Send movement command and update state variable"""
-	global c_f_stu, c_b_stu, c_l_stu, c_r_stu, c_ls_stu, c_rs_stu
+	global c_f_stu, c_b_stu, c_l_stu, c_r_stu, c_ls_stu, c_rs_stu, c_bla_stu, c_bra_stu, c_strafe_l_stu, c_strafe_r_stu
 
 	state_dict = {
 		'c_f_stu': lambda: globals().update({'c_f_stu': state_value}),
@@ -176,6 +195,10 @@ def send_movement_command(command, state_var_name, state_value=1):
 		'c_r_stu': lambda: globals().update({'c_r_stu': state_value}),
 		'c_ls_stu': lambda: globals().update({'c_ls_stu': state_value}),
 		'c_rs_stu': lambda: globals().update({'c_rs_stu': state_value}),
+		'c_bla_stu': lambda: globals().update({'c_bla_stu': state_value}),
+		'c_bra_stu': lambda: globals().update({'c_bra_stu': state_value}),
+		'c_strafe_l_stu': lambda: globals().update({'c_strafe_l_stu': state_value}),
+		'c_strafe_r_stu': lambda: globals().update({'c_strafe_r_stu': state_value}),
 	}
 
 	current_state = globals().get(state_var_name, 0)
@@ -247,6 +270,26 @@ def call_RightSide(event):
 	send_movement_command(CMD_FORWARD_RIGHT_ARC, 'c_rs_stu')
 
 
+def call_BackLeftArc(event):
+	"""Command car to move in a backward-left arc"""
+	send_movement_command(CMD_BACKWARD_LEFT_ARC, 'c_bla_stu')
+
+
+def call_BackRightArc(event):
+	"""Command car to move in a backward-right arc"""
+	send_movement_command(CMD_BACKWARD_RIGHT_ARC, 'c_bra_stu')
+
+
+def call_StrafeLeft(event):
+	"""Sidestep left: turn, one step forward, turn back, one step back"""
+	send_movement_command(CMD_STRAFE_LEFT, 'c_strafe_l_stu')
+
+
+def call_StrafeRight(event):
+	"""Sidestep right: turn, one step forward, turn back, one step back"""
+	send_movement_command(CMD_STRAFE_RIGHT, 'c_strafe_r_stu')
+
+
 def call_DS(event):
 	"""Direction Stop"""
 	global DS_stu
@@ -271,11 +314,15 @@ def call_FB_stop(event):
 
 def call_Turn_stop(event):
 	"""Stop turning movement"""
-	global c_l_stu, c_r_stu, c_ls_stu, c_rs_stu
+	global c_l_stu, c_r_stu, c_ls_stu, c_rs_stu, c_bla_stu, c_bra_stu, c_strafe_l_stu, c_strafe_r_stu
 	c_l_stu = 0
 	c_r_stu = 0
 	c_ls_stu = 0
 	c_rs_stu = 0
+	c_bla_stu = 0
+	c_bra_stu = 0
+	c_strafe_l_stu = 0
+	c_strafe_r_stu = 0
 	send_command(CMD_TURN_STOP)
 
 
@@ -1109,8 +1156,8 @@ def create_ip_entry(root, color_text):
 	l_ip_3 = tk.Label(root, width=10, text='IP Address:', fg=color_text, bg='#000000')
 	l_ip_3.place(x=175, y=15)
 
-	Btn14 = tk.Button(root, width=8, height=2, text='Connect', fg=color_text, bg=color_btn,
-	                  command=connect_click, relief='ridge')
+	Btn14 = tk.Button(root, width=8, height=2, text='Connect\n[Enter]', font=BTN_FONT,
+	                  fg=color_text, bg=color_btn, command=connect_click, relief='ridge')
 	Btn14.place(x=315, y=15)
 
 	root.bind('<Return>', connect)
@@ -1157,101 +1204,122 @@ def create_movement_buttons(root, color_text, color_btn):
 	arc_factor_slider_widget = arc_factor_slider
 	arc_factor_value_label_widget = arc_factor_value_label
 
-	# Movement buttons (Forward, Backward, Left, Right) - Repositioned
-	Btn0 = tk.Button(root, width=8, text='Forward', fg=color_text, bg=color_btn, relief='ridge')
-	Btn1 = tk.Button(root, width=8, text='Backward', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_LeftSide = tk.Button(root, width=8, text='Arc Left', fg=color_text, bg=color_btn, relief='ridge')
-	Btn2 = tk.Button(root, width=8, text='Left', fg=color_text, bg=color_btn, relief='ridge')
-	Btn3 = tk.Button(root, width=8, text='Right', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_RightSide = tk.Button(root, width=8, text='Arc Right', fg=color_text, bg=color_btn, relief='ridge')
+	# Three columns stay left of the camera pad (x=330).
+	col = (20, 112, 204)
+	row = (258, 288, 318, 348, 378)
+	btn = dict(width=12, font=BTN_FONT, fg=color_text, bg=color_btn, relief='ridge')
 
-	Btn0.place(x=100, y=265)    # Forward (center top)
-	Btn_LeftSide.place(x=30, y=265) # Left Side (left top, above Left)
-	Btn_RightSide.place(x=170, y=265) # Right Side (right top, above Right)
-	Btn1.place(x=100, y=300)    # Backward (center middle)
-	Btn2.place(x=30, y=300)     # Left (left middle)
-	Btn3.place(x=170, y=300)    # Right (right middle)
+	Btn_LeftSide = tk.Button(root, text='Arc FL [F]', **btn)
+	Btn0 = tk.Button(root, text='Forward [W]', **btn)
+	Btn_RightSide = tk.Button(root, text='Arc FR [G]', **btn)
+	Btn2 = tk.Button(root, text='Left [A]', **btn)
+	Btn1 = tk.Button(root, text='Backward [S]', **btn)
+	Btn3 = tk.Button(root, text='Right [D]', **btn)
+	Btn_BackLeft = tk.Button(root, text='Arc BL [V]', **btn)
+	Btn_BackRight = tk.Button(root, text='Arc BR [B]', **btn)
+	Btn_StrafeL = tk.Button(root, text='Strafe L [Q]', **btn)
+	Btn_StrafeR = tk.Button(root, text='Strafe R [E]', **btn)
 
-	# Switch buttons (Port 1, 2, 3) - Repositioned
-	Btn_Switch_1 = tk.Button(root, width=8, text='Port 1', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_Switch_2 = tk.Button(root, width=8, text='Port 2', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_Switch_3 = tk.Button(root, width=8, text='Port 3', fg=color_text, bg=color_btn, relief='ridge')
+	Btn_LeftSide.place(x=col[0], y=row[0])
+	Btn0.place(x=col[1], y=row[0])
+	Btn_RightSide.place(x=col[2], y=row[0])
+	Btn2.place(x=col[0], y=row[1])
+	Btn1.place(x=col[1], y=row[1])
+	Btn3.place(x=col[2], y=row[1])
+	Btn_BackLeft.place(x=col[0], y=row[2])
+	Btn_BackRight.place(x=col[2], y=row[2])
+	Btn_StrafeL.place(x=col[0], y=row[3])
+	Btn_StrafeR.place(x=col[2], y=row[3])
 
-	Btn_Switch_1.place(x=30, y=345)
-	Btn_Switch_2.place(x=100, y=345)
-	Btn_Switch_3.place(x=170, y=345)
+	Btn_Switch_1 = tk.Button(root, text='Port 1 [1]', **btn)
+	Btn_Switch_2 = tk.Button(root, text='Port 2 [2]', **btn)
+	Btn_Switch_3 = tk.Button(root, text='Port 3 [3]', **btn)
+	Btn_Switch_1.place(x=col[0], y=row[4])
+	Btn_Switch_2.place(x=col[1], y=row[4])
+	Btn_Switch_3.place(x=col[2], y=row[4])
+
+	Btn_StrafeL.bind('<ButtonPress-1>', call_StrafeLeft)
+	Btn_StrafeL.bind('<ButtonRelease-1>', call_Turn_stop)
+	Btn_StrafeR.bind('<ButtonPress-1>', call_StrafeRight)
+	Btn_StrafeR.bind('<ButtonRelease-1>', call_Turn_stop)
+	Btn_BackLeft.bind('<ButtonPress-1>', call_BackLeftArc)
+	Btn_BackLeft.bind('<ButtonRelease-1>', call_Turn_stop)
+	Btn_BackRight.bind('<ButtonPress-1>', call_BackRightArc)
+	Btn_BackRight.bind('<ButtonRelease-1>', call_Turn_stop)
 
 	Btn_Switch_1.bind('<ButtonPress-1>', call_Switch_1)
 	Btn_Switch_2.bind('<ButtonPress-1>', call_Switch_2)
 	Btn_Switch_3.bind('<ButtonPress-1>', call_Switch_3)
 
-	# Bind keyboard events
-	root.bind('<KeyPress-w>', call_forward)
-	root.bind('<KeyRelease-w>', call_DS)
-	root.bind('<KeyPress-s>', call_back)
-	root.bind('<KeyRelease-s>', call_DS)
-	root.bind('<KeyPress-a>', call_Left)
-	root.bind('<KeyRelease-a>', call_TS)
-	root.bind('<KeyPress-d>', call_Right)
-	root.bind('<KeyRelease-d>', call_TS)
+	root.bind('<KeyPress-w>', _key(call_forward))
+	root.bind('<KeyRelease-w>', _key(call_FB_stop))
+	root.bind('<KeyPress-s>', _key(call_back))
+	root.bind('<KeyRelease-s>', _key(call_FB_stop))
+	root.bind('<KeyPress-a>', _key(call_Left))
+	root.bind('<KeyRelease-a>', _key(call_Turn_stop))
+	root.bind('<KeyPress-d>', _key(call_Right))
+	root.bind('<KeyRelease-d>', _key(call_Turn_stop))
 
-	root.bind('<KeyRelease-w>', call_FB_stop)
-	root.bind('<KeyRelease-s>', call_FB_stop)
-	root.bind('<KeyRelease-a>', call_Turn_stop)
-	root.bind('<KeyRelease-d>', call_Turn_stop)
+	root.bind('<KeyPress-f>', _key(call_LeftSide))
+	root.bind('<KeyRelease-f>', _key(call_Turn_stop))
+	root.bind('<KeyPress-g>', _key(call_RightSide))
+	root.bind('<KeyRelease-g>', _key(call_Turn_stop))
+	root.bind('<KeyPress-v>', _key(call_BackLeftArc))
+	root.bind('<KeyRelease-v>', _key(call_Turn_stop))
+	root.bind('<KeyPress-b>', _key(call_BackRightArc))
+	root.bind('<KeyRelease-b>', _key(call_Turn_stop))
 
-	# Additional keyboard shortcuts for sideways movement
-	root.bind('<KeyPress-q>', call_LeftSide)
-	root.bind('<KeyPress-e>', call_RightSide)
-	root.bind('<KeyRelease-q>', call_Turn_stop)
-	root.bind('<KeyRelease-e>', call_Turn_stop)
+	root.bind('<KeyPress-q>', _key(call_StrafeLeft))
+	root.bind('<KeyPress-e>', _key(call_StrafeRight))
+	root.bind('<KeyRelease-q>', _key(call_Turn_stop))
+	root.bind('<KeyRelease-e>', _key(call_Turn_stop))
 
-	root.bind('<KeyPress-h>', call_headhome)
+	root.bind('<KeyPress-1>', _key(call_Switch_1))
+	root.bind('<KeyPress-2>', _key(call_Switch_2))
+	root.bind('<KeyPress-3>', _key(call_Switch_3))
+	root.bind('<KeyPress-KP_1>', _key(call_Switch_1))
+	root.bind('<KeyPress-KP_2>', _key(call_Switch_2))
+	root.bind('<KeyPress-KP_3>', _key(call_Switch_3))
 
-	# Bind mouse events
+	root.bind('<KeyPress-h>', _key(call_headhome))
+
 	Btn0.bind('<ButtonPress-1>', call_forward)
-	Btn0.bind('<ButtonRelease-1>', call_DS)
+	Btn0.bind('<ButtonRelease-1>', call_FB_stop)
 	Btn1.bind('<ButtonPress-1>', call_back)
-	Btn1.bind('<ButtonRelease-1>', call_DS)
+	Btn1.bind('<ButtonRelease-1>', call_FB_stop)
 	Btn2.bind('<ButtonPress-1>', call_Left)
-	Btn2.bind('<ButtonRelease-1>', call_TS)
+	Btn2.bind('<ButtonRelease-1>', call_Turn_stop)
 	Btn3.bind('<ButtonPress-1>', call_Right)
-	Btn3.bind('<ButtonRelease-1>', call_TS)
+	Btn3.bind('<ButtonRelease-1>', call_Turn_stop)
 	Btn_LeftSide.bind('<ButtonPress-1>', call_LeftSide)
 	Btn_LeftSide.bind('<ButtonRelease-1>', call_Turn_stop)
 	Btn_RightSide.bind('<ButtonPress-1>', call_RightSide)
 	Btn_RightSide.bind('<ButtonRelease-1>', call_Turn_stop)
 
-	Btn0.bind('<ButtonRelease-1>', call_FB_stop)
-	Btn1.bind('<ButtonRelease-1>', call_FB_stop)
-	Btn2.bind('<ButtonRelease-1>', call_Turn_stop)
-	Btn3.bind('<ButtonRelease-1>', call_Turn_stop)
-
 
 def create_camera_control_buttons(root, color_text, color_btn):
 	"""Create camera control buttons (pan/tilt)"""
-	Btn_up = tk.Button(root, width=8, text='Up', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_down = tk.Button(root, width=8, text='Down', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_left = tk.Button(root, width=8, text='Left', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_right = tk.Button(root, width=8, text='Right', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_home = tk.Button(root, width=8, text='Home', fg=color_text, bg=color_btn, relief='ridge')
-	
-	# Position camera buttons on the RIGHT side
-	Btn_up.place(x=400, y=195 + 70)      # Up
-	Btn_down.place(x=400, y=265 + 70)    # Down
-	Btn_left.place(x=330, y=230 + 70)    # Left
-	Btn_right.place(x=470, y=230 + 70)   # Right
-	Btn_home.place(x=400, y=230 + 70)    # Home
+	cam = dict(width=9, font=BTN_FONT, fg=color_text, bg=color_btn, relief='ridge')
+	Btn_up = tk.Button(root, text='Up [I]', **cam)
+	Btn_down = tk.Button(root, text='Down [K]', **cam)
+	Btn_left = tk.Button(root, text='Left [J]', **cam)
+	Btn_right = tk.Button(root, text='Right [L]', **cam)
+	Btn_home = tk.Button(root, text='Home [H]', **cam)
 
-	# Keyboard bindings
-	root.bind('<KeyPress-i>', call_headup)
-	root.bind('<KeyRelease-i>', call_UDstop)
-	root.bind('<KeyPress-k>', call_headdown)
-	root.bind('<KeyRelease-k>', call_UDstop)
-	root.bind('<KeyPress-j>', call_headleft)
-	root.bind('<KeyRelease-j>', call_LRstop)
-	root.bind('<KeyPress-l>', call_headright)
-	root.bind('<KeyRelease-l>', call_LRstop)
+	Btn_up.place(x=400, y=265)
+	Btn_down.place(x=400, y=335)
+	Btn_left.place(x=330, y=300)
+	Btn_right.place(x=470, y=300)
+	Btn_home.place(x=400, y=300)
+
+	root.bind('<KeyPress-i>', _key(call_headup))
+	root.bind('<KeyRelease-i>', _key(call_UDstop))
+	root.bind('<KeyPress-k>', _key(call_headdown))
+	root.bind('<KeyRelease-k>', _key(call_UDstop))
+	root.bind('<KeyPress-j>', _key(call_headleft))
+	root.bind('<KeyRelease-j>', _key(call_LRstop))
+	root.bind('<KeyPress-l>', _key(call_headright))
+	root.bind('<KeyRelease-l>', _key(call_LRstop))
 
 	# Mouse bindings
 	Btn_up.bind('<ButtonPress-1>', call_headup)
@@ -1270,43 +1338,44 @@ def create_feature_buttons(root, color_text, color_btn):
 	global Btn_Steady, Btn_SmoothCam, Btn_ServoStandby, Btn_CameraPause
 	global servo_standby_state, camera_pause_state
 
-	# Steady mode button
-	Btn_Steady = tk.Button(root, width=10, text='Steady [Z]', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_Steady.place(x=30, y=410)
-	root.bind('<KeyPress-z>', call_steady)
+	# Below the movement grid, so they do not cover Strafe or the arcs.
+	Btn_Steady = tk.Button(root, width=12, text='Steady [Z]', font=BTN_FONT,
+	                       fg=color_text, bg=color_btn, relief='ridge')
+	Btn_Steady.place(x=20, y=418)
+	root.bind('<KeyPress-z>', _key(call_steady))
 	Btn_Steady.bind('<ButtonPress-1>', call_steady)
 
-	# SmoothCam button
-	Btn_SmoothCam = tk.Button(root, width=10, text='Smooth-Cam [N]', fg=color_text, bg=color_btn, relief='ridge')
-	Btn_SmoothCam.place(x=115, y=410)
-	root.bind('<KeyPress-n>', call_SmoothCam)
+	Btn_SmoothCam = tk.Button(root, width=14, text='Smooth-Cam [N]', font=BTN_FONT,
+	                          fg=color_text, bg=color_btn, relief='ridge')
+	Btn_SmoothCam.place(x=130, y=418)
+	root.bind('<KeyPress-n>', _key(call_SmoothCam))
 	Btn_SmoothCam.bind('<ButtonPress-1>', call_SmoothCam)
 
 	# Power Management buttons - initialize with current state from server
 	# Servo Standby button
 	if servo_standby_state:
 		# Servo is in standby - show "Wake" button (orange)
-		Btn_ServoStandby = tk.Button(root, width=21, text='Servo Wake [M]',
+		Btn_ServoStandby = tk.Button(root, text='Servo Wake [M]', font=BTN_FONT,
 		                              fg='#000000', bg='#FF6D00', relief='ridge')
 	else:
 		# Servo is awake - show "Standby" button (blue)
-		Btn_ServoStandby = tk.Button(root, width=21, text='Servo Standby [M]',
+		Btn_ServoStandby = tk.Button(root, text='Servo Standby [M]', font=BTN_FONT,
 		                              fg=color_text, bg=color_btn, relief='ridge')
-	Btn_ServoStandby.place(x=30, y=480)
-	root.bind('<KeyPress-m>', call_servo_standby)
+	Btn_ServoStandby.place(x=20, y=456)
+	root.bind('<KeyPress-m>', _key(call_servo_standby))
 	Btn_ServoStandby.bind('<ButtonPress-1>', call_servo_standby)
 
 	# Camera Pause button
 	if camera_pause_state:
 		# Camera is paused - show "Resume" button (orange)
-		Btn_CameraPause = tk.Button(root, width=21, text='Camera Resume [,]',
+		Btn_CameraPause = tk.Button(root, text='Camera Resume [,]', font=BTN_FONT,
 		                             fg='#000000', bg='#FF6D00', relief='ridge')
 	else:
 		# Camera is active - show "Pause" button (blue)
-		Btn_CameraPause = tk.Button(root, width=21, text='Camera Pause [,]',
+		Btn_CameraPause = tk.Button(root, text='Camera Pause [,]', font=BTN_FONT,
 		                             fg=color_text, bg=color_btn, relief='ridge')
-	Btn_CameraPause.place(x=200, y=480)
-	root.bind('<KeyPress-comma>', call_camera_pause)
+	Btn_CameraPause.place(x=150, y=456)
+	root.bind('<KeyPress-comma>', _key(call_camera_pause))
 	Btn_CameraPause.bind('<ButtonPress-1>', call_camera_pause)
 
 

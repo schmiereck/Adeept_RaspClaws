@@ -426,7 +426,9 @@ def handle_movement_command(data):
                 # and notify GUI so button state stays in sync.
                 if servo_standby_active and move_command in [
                         CMD_FORWARD, CMD_BACKWARD, CMD_LEFT, CMD_RIGHT,
-                        CMD_FORWARD_LEFT_ARC, CMD_FORWARD_RIGHT_ARC
+                        CMD_FORWARD_LEFT_ARC, CMD_FORWARD_RIGHT_ARC,
+                        CMD_BACKWARD_LEFT_ARC, CMD_BACKWARD_RIGHT_ARC,
+                        CMD_STRAFE_LEFT, CMD_STRAFE_RIGHT
                 ]:
                         print("[GUIServer] Auto-wakeup: movement command received while servos in standby")
                         cmd_handler.set_servo_standby(False)

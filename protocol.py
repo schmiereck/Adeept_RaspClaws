@@ -22,13 +22,16 @@ CMD_LEFT = 'left'
 CMD_RIGHT = 'right'
 CMD_TURN_STOP = 'TS'  # Stop turning
 
-# Strafe commands (side movement)
+# Strafe commands (side movement). The gait is a short zigzag:
+# turn, one step forward, turn back, one step backward.
 CMD_STRAFE_LEFT = 'strafeLeft'
 CMD_STRAFE_RIGHT = 'strafeRight'
 
 # Arc movement commands (forward and turn)
 CMD_FORWARD_LEFT_ARC = 'forwardLeftArc'
 CMD_FORWARD_RIGHT_ARC = 'forwardRightArc'
+CMD_BACKWARD_LEFT_ARC = 'backwardLeftArc'
+CMD_BACKWARD_RIGHT_ARC = 'backwardRightArc'
 
 # Internal movement commands (used in Move.py)
 MOVE_STAND = 'stand'  # Stand still position
@@ -118,8 +121,10 @@ GUI_TO_MOVE_COMMAND_MAP = {
     CMD_LEFT: CMD_LEFT,
     CMD_RIGHT: CMD_RIGHT,
     CMD_TURN_STOP: MOVE_NO,
-    CMD_STRAFE_LEFT: CMD_LEFT,  # Strafe left
-    CMD_STRAFE_RIGHT: CMD_RIGHT,  # Strafe right
+    CMD_STRAFE_LEFT: CMD_STRAFE_LEFT,  # Sidestep by turn and a short step
+    CMD_STRAFE_RIGHT: CMD_STRAFE_RIGHT,  # Sidestep by turn and a short step
     CMD_FORWARD_LEFT_ARC: CMD_FORWARD_LEFT_ARC,  # Forward left arc
     CMD_FORWARD_RIGHT_ARC: CMD_FORWARD_RIGHT_ARC,  # Forward right arc
+    CMD_BACKWARD_LEFT_ARC: CMD_BACKWARD_LEFT_ARC,  # Backward left arc
+    CMD_BACKWARD_RIGHT_ARC: CMD_BACKWARD_RIGHT_ARC,  # Backward right arc
 }
