@@ -643,29 +643,36 @@ def lower_legs_smoothly(target_vertical_offset=-10, interpolation_steps=10):
         target_vertical_offset: The target vertical offset (e.g., -10)
         interpolation_steps: Number of steps for smooth interpolation.
     """
+    global _lower_requested
     print(f"[lower_legs_smoothly] Starting smooth lowering with {interpolation_steps} steps.")
+    _lower_requested = True
+    if not _lower_feet(interpolation_steps, target_vertical_offset):
+        print("[lower_legs_smoothly] Cancelled.")
+        return
+    _lower_requested = False
+    print("[lower_legs_smoothly] Finished smooth lowering.")
+
+
+def _lower_feet(interpolation_steps=10, target_vertical_offset=-10):
+    """Put every foot down together. Returns False if a new walk command cancelled it."""
+    steps = max(1, int(interpolation_steps))
+    moves = []
     for leg_name_long in LEG_CONFIG.keys():
-        h_channel, v_channel, base_h, base_v, is_left = LEG_CONFIG[leg_name_long]
-
-        # Determine target vertical PWM for this leg
-        if is_left:
-            height_flag = leftSide_height
-        else:
-            height_flag = rightSide_height
-
+        _h_channel, v_channel, _base_h, base_v, is_left = LEG_CONFIG[leg_name_long]
+        height_flag = leftSide_height if is_left else rightSide_height
         if height_flag:
             target_v_pwm = base_v + target_vertical_offset
         else:
             target_v_pwm = base_v - target_vertical_offset
-        
-        # Move vertical servo smoothly
-        print(f"  [lower_legs_smoothly] Leg {leg_name_long} V_channel {v_channel} to {target_v_pwm}")
-        set_servo_smooth(v_channel, target_v_pwm, steps=interpolation_steps)
-        
-        # Also move horizontal servos to base (300) for stability
-        #print(f"  [lower_legs_smoothly] Leg {leg_name_long} H_channel {h_channel} to {base_h}")
-        #set_servo_smooth(h_channel, base_h, steps=interpolation_steps)
-    print("[lower_legs_smoothly] Finished smooth lowering.")
+        moves.append((v_channel, servo_current_pos[v_channel], target_v_pwm))
+    for step in range(1, steps + 1):
+        if not _lower_requested:
+            return False
+        for v_channel, current, target_v_pwm in moves:
+            pos = int(current + (target_v_pwm - current) * (step / steps))
+            set_servo_immediate(v_channel, pos)
+        time.sleep(0.01)
+    return True
 
 
 """
@@ -1023,6 +1030,12 @@ STRAFE_DRIVE_CYCLES = 1
 _strafe_segment = 0
 _strafe_cycle_count = 0
 _unwind_steps = 0
+# False until the first wakeup has put the legs in the initial stance.
+_pose_initialized = False
+# Stop asks the gait thread to put every foot down. A new walk command clears it.
+_lower_requested = False
+# After a real stop, do not pull the legs into the steady stance.
+_hold_pose = False
 _STRAFE_ORDER = {
     CMD_STRAFE_LEFT: ('TL', 'F', 'TR', 'B'),
     CMD_STRAFE_RIGHT: ('TR', 'F', 'TL', 'B'),
@@ -1100,7 +1113,24 @@ def move_thread():
     Performs one small increment of the walk cycle per call, creating smooth,
     continuous movement.
     """
-    global gait_phase, direction_command, turn_command, movement_speed_max, movement_speed, steadyMode, abort_current_movement, _last_command, _last_speed_sign, _steps_since_change, _direction_changed, _stop_counter, _strafe_segment, _strafe_cycle_count, _unwind_steps
+    global gait_phase, direction_command, turn_command, movement_speed_max, movement_speed, steadyMode, abort_current_movement, _last_command, _last_speed_sign, _steps_since_change, _direction_changed, _stop_counter, _strafe_segment, _strafe_cycle_count, _unwind_steps, _lower_requested, _hold_pose
+
+    if _lower_requested:
+        finished = _lower_feet(max(5, int(20 - movement_speed / 4)))
+        still_stopped = (
+            _lower_requested
+            and direction_command == MOVE_NO
+            and turn_command == MOVE_NO
+        )
+        if not still_stopped:
+            # A new walk command took over. Keep the cycle and do not pause.
+            _lower_requested = False
+            return
+        if finished:
+            _lower_requested = False
+            rm.pause()
+            print(f"[gait] feet down, phase kept at {gait_phase:.2f}")
+        return
 
     if steadyMode and _unwind_steps <= 0:
         steady_X()
@@ -1117,7 +1147,6 @@ def move_thread():
 
         # Reset flags and phase after smooth lowering is complete
         abort_current_movement = False  # Reset flag
-        gait_phase = 0.0  # Reset phase
         steadyMode = 0 # Ensure steady mode is off after stopping movement
         #rm.pause() # Ensure RobotM thread is paused after smooth lowering is complete
 
@@ -1175,24 +1204,15 @@ def move_thread():
             
             # Reset flags and phase after smooth lowering is complete
             abort_current_movement = False  # Reset flag
-            gait_phase = 0.0  # Reset phase
             steadyMode = 0 # Ensure steady mode is off after stopping movement
             # rm.pause() # Pausing the thread is now handled by the calling function.
 
             return # IMPORTANT: return here to prevent further movement or stand() from overriding    # If no movement command is active, stand still and reset the gait phase
 
     if not movement_active:
-        handle_stand_or_steady()
-
-        # FT40 Phase 4: Don\'t immediately reset phase - allow smooth restart after short stops
-        _stop_counter += 1
-        if _stop_counter > _stop_threshold:
-            # Only reset phase after prolonged stop (~0.5 seconds)
-            # This allows smooth restart after brief button releases
-            if gait_phase != 0.0:
-                print(f"[FT40] Phase reset after long stop (counter={_stop_counter})")
-                gait_phase = 0.0
-        # If stop is brief, phase is preserved for smooth continuation
+        # A stop keeps the stride. Only the first stance pulls the legs outward.
+        if not _hold_pose:
+            handle_stand_or_steady()
         return
 
     # Movement is active - reset stop counter
@@ -1497,9 +1517,9 @@ def _unwind_strafe_heading():
     global _unwind_steps, turn_command, direction_command
     yaw = _strafe_yaw_cycles()
     steps = int(round(abs(yaw) * CYCLE_STEPS))
-    _reset_strafe_progress()
     if steps < 2:
         return
+    _reset_strafe_progress()
     direction_command = MOVE_NO
     turn_command = CMD_RIGHT if yaw > 0 else CMD_LEFT
     _unwind_steps = steps
@@ -1554,11 +1574,28 @@ def _advance_strafe_segment(command):
     print(f"[strafe] next {name} ({_strafe_segment + 1}/4)")
 
 
+_last_turn = MOVE_NO
+
+
+def _cancel_lower():
+    """A new walk command takes over before the feet are put down."""
+    global _lower_requested
+    _lower_requested = False
+
+
+def _remember_turn(turn):
+    """Reset the strafe pattern only when the kind of turn actually changes."""
+    global _last_turn
+    if turn != _last_turn:
+        _reset_strafe_progress()
+    _last_turn = turn
+
+
 def set_direction_and_resume(direction, turn='no'):
     """Set direction command and resume robot movement"""
     global direction_command, turn_command
-    if turn != turn_command:
-        _reset_strafe_progress()
+    _cancel_lower()
+    _remember_turn(turn)
     direction_command = direction
     turn_command = turn
     rm.resume()
@@ -1567,60 +1604,42 @@ def set_direction_and_resume(direction, turn='no'):
 def set_turn_and_resume(turn):
     """Set turn command and resume robot movement"""
     global turn_command, direction_command
-    if turn != turn_command:
-        _reset_strafe_progress()
+    _cancel_lower()
+    _remember_turn(turn)
     direction_command = MOVE_NO # Ensure no conflicting forward/backward command
     turn_command = turn
     rm.resume()
 
 
-def set_direction_and_pause(direction):
-    """Set direction command and pause robot movement"""
-    global direction_command, abort_current_movement, gait_phase, steadyMode, movement_speed
-    _unwind_strafe_heading()
-    direction_command = direction
-    # Set abort flag to immediately stop any ongoing movement cycle
-    # The abort_current_movement flag is no longer directly used in move_thread for pausing,
-    # but is still set for consistency if needed elsewhere.
-    abort_current_movement = True
-    print(f"[set_direction_and_pause] Setting abort flag, direction={direction}")
-    print(f"[set_direction_and_pause] Initiating smooth lowering...")
-    
-    # Perform smooth lowering immediately. lower_legs_smoothly is now blocking.
-    interpolation_steps = max(5, int(20 - movement_speed / 4))
-    lower_legs_smoothly(target_vertical_offset=-10, interpolation_steps=interpolation_steps)
+def _request_lower_if_idle():
+    """Put the feet down only when no walk command is still active."""
+    global _lower_requested, _hold_pose
+    walking = direction_command in (CMD_FORWARD, CMD_BACKWARD)
+    turning = turn_command not in (MOVE_NO, MOVE_STAND)
+    if walking or turning:
+        return
+    _hold_pose = True
+    _lower_requested = True
+    rm.resume()
 
-    print("[set_direction_and_pause] Smooth lowering completed. Pausing thread.")
-    # After smooth lowering is complete, pause the thread and reset flags
-    abort_current_movement = False # Reset abort flag
-    gait_phase = 0.0 # Reset gait phase
-    steadyMode = 0 # Ensure steady mode is off
-    rm.pause() # Pause the RobotM thread now that lowering is complete
+
+def set_direction_and_pause(direction):
+    """Stop forward/back. Feet go down unless another gait is still commanded."""
+    global direction_command
+    _unwind_strafe_heading()
+    direction_command = MOVE_NO
+    print(f"[set_direction_and_pause] Stop ({direction}), phase {gait_phase:.2f}")
+    _request_lower_if_idle()
 
 
 def set_turn_and_pause():
-    """Set turn to 'no' and pause robot movement"""
-    global turn_command, direction_command, abort_current_movement, gait_phase, steadyMode, movement_speed
+    """Stop turning and forward/back, then put the feet down."""
+    global turn_command, direction_command
     _unwind_strafe_heading()
     turn_command = MOVE_NO
-    direction_command = MOVE_NO  # Also reset direction (user released all movement buttons)
-    # Set abort flag to immediately stop any ongoing movement cycle
-    # The abort_current_movement flag is no longer directly used in move_thread for pausing,
-    # but is still set for consistency if needed elsewhere.
-    abort_current_movement = True
-    print("[set_turn_and_pause] Setting abort flag, turn=no, direction=no")
-    print(f"[set_turn_and_pause] Initiating smooth lowering...")
-
-    # Perform smooth lowering immediately. lower_legs_smoothly is now blocking.
-    interpolation_steps = max(5, int(20 - movement_speed / 4))
-    lower_legs_smoothly(target_vertical_offset=-10, interpolation_steps=interpolation_steps)
-
-    print("[set_turn_and_pause] Smooth lowering completed. Pausing thread.")
-    # After smooth lowering is complete, pause the thread and reset flags
-    abort_current_movement = False # Reset abort flag
-    gait_phase = 0.0 # Reset gait phase
-    steadyMode = 0 # Ensure steady mode is off
-    rm.pause() # Pause the RobotM thread now that lowering is complete
+    direction_command = MOVE_NO
+    print(f"[set_turn_and_pause] Stop, phase {gait_phase:.2f}")
+    _request_lower_if_idle()
 
 
 def handle_movement_command(command):
@@ -1720,30 +1739,42 @@ def standby():
     print("✓ All servos in STANDBY - legs are soft, low power consumption")
 
 
+def _restore_leg_pose():
+    """Power the leg servos at the last commanded angles. Channels 0-11 only."""
+    for channel in range(12):
+        set_servo_immediate(channel, servo_current_pos[channel])
+    print(f"[wakeup] Restored leg pose, gait phase {gait_phase:.2f}")
+
+
 def wakeup():
     """
-    Wake up servos from standby - moves servos to stand position.
+    Wake the servos.
+
+    The first wakeup puts the legs in the initial stance. After that, wakeup
+    returns them to the angles they had when they were switched off, including
+    a gait cycle that was only half finished.
     """
-    print("⚡ WAKEUP - Moving servos to stand position")
-    global direction_command, turn_command, step_set, move_stu
+    print("⚡ WAKEUP")
+    global direction_command, turn_command, step_set, move_stu, _pose_initialized, _hold_pose
 
-    # Reset movement commands to safe defaults
-    direction_command = MOVE_STAND  # Set to stand to trigger stand() in move_thread
-    turn_command = MOVE_NO
-    step_set = 1  # Reset walk cycle to beginning
-    move_stu = 1  # Re-enable movement (was set to 0 in standby)
+    move_stu = 1
 
-    # Move servos to stand position (safe, known position)
-    # This is better than restoring old positions because servos may have been
-    # moved manually during standby
-    stand()  # Execute stand position immediately
-    restore_head()  # Head keeps its last pan/tilt; home is a separate command
+    if not _pose_initialized:
+        direction_command = MOVE_NO
+        turn_command = MOVE_NO
+        _hold_pose = False
+        step_set = 1
+        stand()
+        restore_head()
+        _pose_initialized = True
+        # The running thread applies the steady stance while no gait is commanded.
+        print("[WAKEUP] Initial stance")
+        rm.resume()
+        return
 
-    # Reset to 'no' after stand is complete
     direction_command = MOVE_NO
-
-    # Resume the RobotM thread to allow movement again
-    print("[WAKEUP] Resuming RobotM thread")
-    rm.resume()
-
-    print("✓ All servos in stand position - robot ready")
+    _restore_leg_pose()
+    restore_head()
+    # Stay paused. Resuming here would pull the legs into the steady stance.
+    rm.pause()
+    print("[WAKEUP] Legs held at the previous angles")
