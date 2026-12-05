@@ -962,22 +962,11 @@ def look_home():
     print(f"   from L/R={old_left_right}, U/D={old_up_down}")
     print(f"   to   L/R={CAMERA_LEFT_RIGHT_DEFAULT}, U/D={CAMERA_UP_DOWN_DEFAULT}")
     
-    # IMPORTANT: Use CAMERA_*_DEFAULT constants directly instead of pwm12/pwm13
-    # This ensures we always use the current/updated default values
-    # (not the values that were set at module import time)
-    default_positions = [
-        pwm0, pwm1, pwm2, pwm3,
-        pwm4, pwm5, pwm6, pwm7,
-        pwm8, pwm9, pwm10, pwm11,
-        CAMERA_LEFT_RIGHT_DEFAULT,  # Use constant instead of pwm12
-        CAMERA_UP_DOWN_DEFAULT,     # Use constant instead of pwm13
-        pwm14, pwm15
-    ]
-    for i in range(16):
-        pwm.channels[i].duty_cycle = _pulse_to_duty_cycle(default_positions[i])
-    # Update tracking variables to match defaults
+    # Only the head. Channels 0-11 are the legs and stay in their current stance.
     Left_Right_input = CAMERA_LEFT_RIGHT_DEFAULT
     Up_Down_input = CAMERA_UP_DOWN_DEFAULT
+    pwm.channels[12].duty_cycle = _pulse_to_duty_cycle(Left_Right_input)
+    pwm.channels[13].duty_cycle = _pulse_to_duty_cycle(Up_Down_input)
 
 
 def restore_head():
