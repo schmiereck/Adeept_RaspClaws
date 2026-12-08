@@ -852,9 +852,11 @@ def _lower_feet(interpolation_steps=10, target_vertical_offset=-10):
             target_v_pwm = base_v - target_vertical_offset
         moves.append((v_channel, servo_current_pos[v_channel], target_v_pwm))
     for step in range(1, steps + 1):
-        if not _lower_requested:
+        if not _lower_requested or not move_stu:
             return False
         for v_channel, current, target_v_pwm in moves:
+            if not _lower_requested or not move_stu:
+                return False
             pos = int(current + (target_v_pwm - current) * (step / steps))
             set_servo_immediate(v_channel, pos)
         time.sleep(0.01)
@@ -1302,6 +1304,11 @@ def move_thread():
     continuous movement.
     """
     global gait_phase, direction_command, turn_command, movement_speed_max, movement_speed, steadyMode, abort_current_movement, _last_command, _last_speed_sign, _steps_since_change, _direction_changed, _stop_counter, _strafe_segment, _strafe_cycle_count, _unwind_steps, _lower_requested, _hold_pose
+
+    if not move_stu:
+        _lower_requested = False
+        rm.pause()
+        return
 
     if _lower_requested:
         finished = _lower_feet(max(5, int(20 - movement_speed / 4)))
@@ -1781,7 +1788,8 @@ def _remember_turn(turn):
 
 def set_direction_and_resume(direction, turn='no'):
     """Set direction command and resume robot movement"""
-    global direction_command, turn_command
+    global direction_command, turn_command, move_stu
+    move_stu = 1
     _cancel_lower()
     _remember_turn(turn)
     direction_command = direction
@@ -1791,7 +1799,8 @@ def set_direction_and_resume(direction, turn='no'):
 
 def set_turn_and_resume(turn):
     """Set turn command and resume robot movement"""
-    global turn_command, direction_command
+    global turn_command, direction_command, move_stu
+    move_stu = 1
     _cancel_lower()
     _remember_turn(turn)
     direction_command = MOVE_NO # Ensure no conflicting forward/backward command
@@ -1800,8 +1809,10 @@ def set_turn_and_resume(turn):
 
 
 def _request_lower_if_idle():
-    """Put the feet down only when no walk command is still active."""
+    """Put the feet down only when awake and no walk command is still active."""
     global _lower_requested, _hold_pose
+    if not move_stu:
+        return
     walking = direction_command in (CMD_FORWARD, CMD_BACKWARD)
     turning = turn_command not in (MOVE_NO, MOVE_STAND)
     if walking or turning:
@@ -1913,12 +1924,19 @@ def standby():
     Saves power while keeping the Pi running.
     """
     print("🔋 Moving servos to STANDBY mode")
-    global move_stu
+    global move_stu, direction_command, turn_command, _unwind_steps, abort_current_movement, steadyMode
     move_stu = 0  # Stop any ongoing movement
+    _cancel_lower()
+    direction_command = MOVE_NO
+    turn_command = MOVE_NO
+    _unwind_steps = 0
+    abort_current_movement = False
+    steadyMode = 0
 
-    # Pause the RobotM thread to stop all movement
+    # Pause the RobotM thread to stop all movement and let any in-flight tick exit
     print("[STANDBY] Pausing RobotM thread")
     rm.pause()
+    time.sleep(0.015)
 
     # Stop PWM signals on all channels
     for channel in range(16):
