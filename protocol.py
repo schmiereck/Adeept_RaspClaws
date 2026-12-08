@@ -51,7 +51,18 @@ CMD_LOOK_UP = 'lookUp'
 CMD_LOOK_DOWN = 'lookDown'
 CMD_LOOK_LEFT = 'lookLeft'
 CMD_LOOK_RIGHT = 'lookRight'
-CMD_LOOK_HOME = 'lookHome'  # Center camera position
+CMD_LOOK_HOME = 'lookHome'  # Center camera position, including the saved mount offset
+
+# Servo mount correction for channels 0-13. The offset file stays on the Pi.
+# Query reply: "HEAD_OFFSET:<14 offsets>,<14 current pulses>\n"
+# Save: "setHeadOffset:<14 offsets>" (does not move). Two numbers still mean pan,tilt.
+# Apply one typed offset and move that servo to its corrected neutral, no reply:
+# "applyOffset:<channel>,<offset>"
+# Live test: "setHeadPos:<channel>,<position>" (no reply, so a slider is not pulled back)
+CMD_HEAD_OFFSET_QUERY = 'headOffset?'
+CMD_SET_HEAD_OFFSET = 'setHeadOffset:'
+CMD_APPLY_SERVO_OFFSET = 'applyOffset:'
+CMD_SET_HEAD_POS = 'setHeadPos:'
 
 # Camera stop commands
 CMD_LR_STOP = 'LRstop'  # Stop left/right pan
@@ -109,6 +120,7 @@ STATUS_CAMERA_PAUSED = 'cameraPaused'  # Camera is paused
 STATUS_CAMERA_RESUMED = 'cameraResumed'  # Camera is resumed
 STATUS_VIDEO_READY = 'VIDEO_READY'  # Video stream is ready
 STATUS_INFO_PREFIX = 'INFO:'  # Prefix for system info messages
+STATUS_HEAD_OFFSET = 'HEAD_OFFSET:'  # Saved pan/tilt offset and the current head position
 
 
 # ==================== Command Mapping ====================

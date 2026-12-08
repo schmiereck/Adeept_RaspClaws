@@ -9,6 +9,7 @@ import threading
 import RPIservo
 import sys
 import os
+import json
 
 # Optional IMU import
 try:
@@ -144,6 +145,208 @@ Up_Down_Max = 500
 Up_Down_Min = 180
 look_wiggle = 15
 move_stu = 1
+
+# Mount correction for every used servo. Channels 0-11 are the legs and stay
+# logical in the gait; the offset is added when the pulse is written. Channels
+# 12 and 13 are the camera. One Left click adds look_wiggle because
+# Left_Right_direction is 1. The file lives on the Pi and is not in git.
+HEAD_OFFSET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'head_offset.json')
+SERVO_CALIB_COUNT = 14
+DEFAULT_PAN_OFFSET = look_wiggle
+DEFAULT_TILT_OFFSET = 0
+servo_offset = [0] * SERVO_CALIB_COUNT
+pan_offset = DEFAULT_PAN_OFFSET
+tilt_offset = DEFAULT_TILT_OFFSET
+
+
+def _clamp_int(value, lo, hi):
+    return max(lo, min(hi, int(value)))
+
+
+def _servo_bounds(channel):
+    """Hardware pulse limits and the mechanical null, before the mount offset."""
+    if channel == 12:
+        return Left_Right_Min, Left_Right_Max, CAMERA_LEFT_RIGHT_DEFAULT
+    if channel == 13:
+        return Up_Down_Min, Up_Down_Max, CAMERA_UP_DOWN_DEFAULT
+    return 100, 520, LEG_SERVO_DEFAULT
+
+
+def _clamp_offset(channel, offset):
+    low, high, null = _servo_bounds(channel)
+    return _clamp_int(offset, low - null, high - null)
+
+
+def _sync_head_names():
+    """Keep the camera names used by look_home aligned with the offset list."""
+    global pan_offset, tilt_offset
+    pan_offset = int(servo_offset[12])
+    tilt_offset = int(servo_offset[13])
+
+
+def pan_home():
+    """Pan position that looks forward, including the saved mount offset."""
+    return _clamp_int(CAMERA_LEFT_RIGHT_DEFAULT + pan_offset, Left_Right_Min, Left_Right_Max)
+
+
+def tilt_home():
+    """Tilt position of the corrected head center."""
+    return _clamp_int(CAMERA_UP_DOWN_DEFAULT + tilt_offset, Up_Down_Min, Up_Down_Max)
+
+
+def _logical_pulse(channel, logical):
+    """Pulse for a gait position. Leg channels pick up their mount offset here."""
+    low, high, _null = _servo_bounds(channel)
+    pulse = int(logical)
+    if 0 <= channel <= 11:
+        pulse += int(servo_offset[channel])
+    return _clamp_int(pulse, low, high)
+
+
+def save_head_offsets():
+    """Write every servo offset next to this module so they survive a restart."""
+    _sync_head_names()
+    payload = {
+        'offsets': [int(value) for value in servo_offset],
+        'pan': int(pan_offset),
+        'tilt': int(tilt_offset),
+    }
+    temporary = HEAD_OFFSET_PATH + '.tmp'
+    with open(temporary, 'w', encoding='utf-8') as handle:
+        json.dump(payload, handle)
+        handle.write('\n')
+    os.replace(temporary, HEAD_OFFSET_PATH)
+
+
+def _apply_default_offsets():
+    global servo_offset
+    servo_offset = [0] * SERVO_CALIB_COUNT
+    servo_offset[12] = _clamp_offset(12, DEFAULT_PAN_OFFSET)
+    servo_offset[13] = _clamp_offset(13, DEFAULT_TILT_OFFSET)
+    _sync_head_names()
+
+
+def load_head_offsets():
+    """Load servo offsets from the Pi. A missing file gets the one-click pan default."""
+    global servo_offset
+    _apply_default_offsets()
+    try:
+        with open(HEAD_OFFSET_PATH, 'r', encoding='utf-8') as handle:
+            payload = json.load(handle)
+        stored = payload.get('offsets') if isinstance(payload, dict) else None
+        if isinstance(stored, list) and len(stored) >= SERVO_CALIB_COUNT:
+            for channel in range(SERVO_CALIB_COUNT):
+                servo_offset[channel] = _clamp_offset(channel, stored[channel])
+        elif isinstance(payload, dict):
+            servo_offset[12] = _clamp_offset(12, payload.get('pan', servo_offset[12]))
+            servo_offset[13] = _clamp_offset(13, payload.get('tilt', servo_offset[13]))
+        else:
+            raise ValueError('offset file is not an object')
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, AttributeError):
+        _apply_default_offsets()
+        try:
+            save_head_offsets()
+        except OSError as error:
+            print(f"[head] Could not write {HEAD_OFFSET_PATH}: {error}")
+    _sync_head_names()
+    print(f"[head] offsets={list(servo_offset)} file={HEAD_OFFSET_PATH}")
+
+
+def set_servo_offsets(offsets):
+    """Store the mount correction for servos 0-13. Does not move them."""
+    global servo_offset
+    values = list(offsets)
+    if len(values) < SERVO_CALIB_COUNT:
+        raise ValueError(f'need {SERVO_CALIB_COUNT} offsets, got {len(values)}')
+    for channel in range(SERVO_CALIB_COUNT):
+        servo_offset[channel] = _clamp_offset(channel, values[channel])
+    _sync_head_names()
+    save_head_offsets()
+    print(f"[head] saved offsets={list(servo_offset)}")
+    return list(servo_offset)
+
+
+def set_head_offsets(pan, tilt):
+    """Store a new camera correction and keep the leg offsets. Does not move."""
+    servo_offset[12] = _clamp_offset(12, pan)
+    servo_offset[13] = _clamp_offset(13, tilt)
+    _sync_head_names()
+    save_head_offsets()
+    print(f"[head] saved pan={pan_offset} tilt={tilt_offset}")
+    return pan_offset, tilt_offset
+
+
+def apply_servo_offset(channel, offset):
+    """Use this offset now and move that servo to its corrected neutral.
+
+    The value stays in memory until Speichern writes the file.
+    """
+    global Left_Right_input, Up_Down_input
+    channel = int(channel)
+    if channel < 0 or channel > 13:
+        raise ValueError(f'servo channel must be 0-13, got {channel}')
+    servo_offset[channel] = _clamp_offset(channel, offset)
+    _sync_head_names()
+    _low, _high, null = _servo_bounds(channel)
+    if channel <= 11:
+        set_servo_immediate(channel, null)
+    else:
+        if pwm is None:
+            initialize_pwm()
+        if channel == 12:
+            Left_Right_input = pan_home()
+            pwm.channels[12].duty_cycle = _pulse_to_duty_cycle(Left_Right_input)
+            servo_current_pos[12] = Left_Right_input
+        else:
+            Up_Down_input = tilt_home()
+            pwm.channels[13].duty_cycle = _pulse_to_duty_cycle(Up_Down_input)
+            servo_current_pos[13] = Up_Down_input
+    print(f"[head] apply channel={channel} offset={servo_offset[channel]}")
+    return servo_offset[channel]
+
+
+def set_head_servo(channel, position):
+    """Move one servo to an absolute test pulse. The stored offset stays."""
+    global Left_Right_input, Up_Down_input
+    if pwm is None:
+        initialize_pwm()
+    channel = int(channel)
+    if channel < 0 or channel > 13:
+        raise ValueError(f'servo channel must be 0-13, got {channel}')
+    low, high, _null = _servo_bounds(channel)
+    position = _clamp_int(position, low, high)
+    if channel <= 11:
+        # Keep the gait value logical, so the next step does not add the offset twice.
+        servo_current_pos[channel] = position - int(servo_offset[channel])
+    elif channel == 12:
+        Left_Right_input = position
+        servo_current_pos[channel] = position
+    else:
+        Up_Down_input = position
+        servo_current_pos[channel] = position
+    pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(position)
+    return position
+
+
+def _physical_position(channel):
+    """Pulse the servo is actually holding, for the calibration sliders."""
+    if channel == 12:
+        return int(Left_Right_input)
+    if channel == 13:
+        return int(Up_Down_input)
+    return _logical_pulse(channel, servo_current_pos[channel])
+
+
+def head_offset_report():
+    """Offsets for servos 0-13, then their current pulses."""
+    offsets = ','.join(str(int(servo_offset[channel])) for channel in range(SERVO_CALIB_COUNT))
+    pulses = ','.join(str(_physical_position(channel)) for channel in range(SERVO_CALIB_COUNT))
+    return f'HEAD_OFFSET:{offsets},{pulses}\n'
+
+
+load_head_offsets()
+Left_Right_input = pan_home()
+Up_Down_input = tilt_home()
 abort_current_movement = False  # Flag to immediately abort ongoing movement cycle
 arc_factor = 0.7  # Factor to control arc tightness. 0 = straight, 1 = pivot turn on inner leg.
 
@@ -277,15 +480,15 @@ def set_servo_smooth(channel, target_pos, steps=0):
 
     current = servo_current_pos[channel]
 
-    # If already at target, just set it
+    # If already at target, just set it. Leg pulses include the mount offset.
     if abs(current - target_pos) < 2:
-        pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(target_pos)
+        pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(_logical_pulse(channel, target_pos))
         servo_current_pos[channel] = target_pos
         return
 
     # Direct move (no interpolation) for speed
     if steps == 0:
-        pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(target_pos)
+        pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(_logical_pulse(channel, target_pos))
         servo_current_pos[channel] = target_pos
     else:
         # Optional interpolation (not recommended in dove functions)
@@ -294,7 +497,7 @@ def set_servo_smooth(channel, target_pos, steps=0):
         for i in range(steps + 1):
             t = i / steps
             pos = int(current + (target_pos - current) * t)
-            pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(pos)
+            pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(_logical_pulse(channel, pos))
             time.sleep(step_delay) # Added sleep here
         # Update tracked position
         servo_current_pos[channel] = target_pos
@@ -315,7 +518,7 @@ def set_servo_immediate(channel, target_pos):
     if channel < 0 or channel > 15:
         return
 
-    pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(target_pos)
+    pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(_logical_pulse(channel, target_pos))
     servo_current_pos[channel] = target_pos
 
 
@@ -411,46 +614,29 @@ def init_all():
     if pwm is None:
         initialize_pwm()
 
-    # Initialize all servos to base positions
-    pwm.channels[0].duty_cycle = _pulse_to_duty_cycle(pwm0)
-    pwm.channels[1].duty_cycle = _pulse_to_duty_cycle(pwm1)
-    pwm.channels[2].duty_cycle = _pulse_to_duty_cycle(pwm2)
-    pwm.channels[3].duty_cycle = _pulse_to_duty_cycle(pwm3)
+    # Leg centers are logical. The mount offset is added in the pulse.
+    for channel, logical in enumerate((pwm0, pwm1, pwm2, pwm3, pwm4, pwm5, pwm6, pwm7, pwm8, pwm9, pwm10, pwm11)):
+        pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(_logical_pulse(channel, logical))
 
-    pwm.channels[4].duty_cycle = _pulse_to_duty_cycle(pwm4)
-    pwm.channels[5].duty_cycle = _pulse_to_duty_cycle(pwm5)
-    pwm.channels[6].duty_cycle = _pulse_to_duty_cycle(pwm6)
-    pwm.channels[7].duty_cycle = _pulse_to_duty_cycle(pwm7)
-
-    pwm.channels[8].duty_cycle = _pulse_to_duty_cycle(pwm8)
-    pwm.channels[9].duty_cycle = _pulse_to_duty_cycle(pwm9)
-    pwm.channels[10].duty_cycle = _pulse_to_duty_cycle(pwm10)
-    pwm.channels[11].duty_cycle = _pulse_to_duty_cycle(pwm11)
-
-    # IMPORTANT: Use CAMERA_*_DEFAULT constants directly for camera servos
-    # This ensures we always use the current/updated default values
-    pwm.channels[12].duty_cycle = _pulse_to_duty_cycle(CAMERA_LEFT_RIGHT_DEFAULT)
-    pwm.channels[13].duty_cycle = _pulse_to_duty_cycle(CAMERA_UP_DOWN_DEFAULT)
+    # Head center is the mechanical default plus the mount offset from head_offset.json.
+    pwm.channels[12].duty_cycle = _pulse_to_duty_cycle(pan_home())
+    pwm.channels[13].duty_cycle = _pulse_to_duty_cycle(tilt_home())
     pwm.channels[14].duty_cycle = _pulse_to_duty_cycle(pwm14)
     pwm.channels[15].duty_cycle = _pulse_to_duty_cycle(pwm15)
-    
-    # Update camera tracking variables to match current defaults
-    Left_Right_input = CAMERA_LEFT_RIGHT_DEFAULT
-    Up_Down_input = CAMERA_UP_DOWN_DEFAULT
-    
+
+    Left_Right_input = pan_home()
+    Up_Down_input = tilt_home()
+
     print(f"🎯 [Move.init_all] Camera servos initialized:")
-    print(f"   CAMERA_LEFT_RIGHT_DEFAULT = {CAMERA_LEFT_RIGHT_DEFAULT}")
-    print(f"   CAMERA_UP_DOWN_DEFAULT = {CAMERA_UP_DOWN_DEFAULT}")
-    print(f"   Servo 12 (pan) duty_cycle set to: {_pulse_to_duty_cycle(CAMERA_LEFT_RIGHT_DEFAULT)}")
-    print(f"   Servo 13 (tilt) duty_cycle set to: {_pulse_to_duty_cycle(CAMERA_UP_DOWN_DEFAULT)}")
-    
-    # Update position tracking - use constants for camera servos
+    print(f"   pan home = {Left_Right_input} (default {CAMERA_LEFT_RIGHT_DEFAULT} + offset {pan_offset})")
+    print(f"   tilt home = {Up_Down_input} (default {CAMERA_UP_DOWN_DEFAULT} + offset {tilt_offset})")
+
     servo_current_pos = [
         pwm0, pwm1, pwm2, pwm3,
         pwm4, pwm5, pwm6, pwm7,
         pwm8, pwm9, pwm10, pwm11,
-        CAMERA_LEFT_RIGHT_DEFAULT,  # Use constant instead of pwm12
-        CAMERA_UP_DOWN_DEFAULT,     # Use constant instead of pwm13
+        Left_Right_input,
+        Up_Down_input,
         pwm14, pwm15
     ]
 
@@ -967,13 +1153,15 @@ def look_home():
     old_up_down = Up_Down_input
     print(f"🏠 [look_home] Resetting camera to home position:")
     print(f"   from L/R={old_left_right}, U/D={old_up_down}")
-    print(f"   to   L/R={CAMERA_LEFT_RIGHT_DEFAULT}, U/D={CAMERA_UP_DOWN_DEFAULT}")
-    
+    print(f"   to   L/R={pan_home()} (offset {pan_offset}), U/D={tilt_home()} (offset {tilt_offset})")
+
     # Only the head. Channels 0-11 are the legs and stay in their current stance.
-    Left_Right_input = CAMERA_LEFT_RIGHT_DEFAULT
-    Up_Down_input = CAMERA_UP_DOWN_DEFAULT
+    Left_Right_input = pan_home()
+    Up_Down_input = tilt_home()
     pwm.channels[12].duty_cycle = _pulse_to_duty_cycle(Left_Right_input)
     pwm.channels[13].duty_cycle = _pulse_to_duty_cycle(Up_Down_input)
+    servo_current_pos[12] = Left_Right_input
+    servo_current_pos[13] = Up_Down_input
 
 
 def restore_head():

@@ -461,6 +461,9 @@ def handle_camera_command(data):
                         # GUI-specific: Send acknowledgment to client for mode changes
                         if data in [CMD_STEADY_CAMERA, CMD_STEADY_CAMERA_OFF, CMD_SMOOTH_CAM, CMD_SMOOTH_CAM_OFF]:
                                 tcpCliSock.send(data.encode())
+                        elif data == CMD_LOOK_HOME:
+                                # So the calibration dialog can follow Home without a second query.
+                                tcpCliSock.send(cmd_handler.head_offset_report().encode())
                 return result
         elif data in [CMD_LR_STOP, CMD_UD_STOP]:
                 # Camera servos don't need explicit stop (they move to position and stay)
@@ -558,9 +561,54 @@ def handle_switch_command(data):
 # Note: handle_line_tracking_command removed - Line Following feature not needed
 
 
+def _offset_numbers(payload):
+        return [int(part) for part in payload.split(',') if part != '']
+
+
+def handle_head_offset_command(data):
+        """Read or store servo mount offsets, or move one servo for a test."""
+        text = data.strip()
+        try:
+                if text == CMD_HEAD_OFFSET_QUERY:
+                        tcpCliSock.send(cmd_handler.head_offset_report().encode())
+                        return True
+                if text.startswith(CMD_APPLY_SERVO_OFFSET):
+                        payload = text[len(CMD_APPLY_SERVO_OFFSET):].split()[0]
+                        channel_text, offset_text = payload.split(',')[:2]
+                        # No reply: the typed offset must stay in the field.
+                        cmd_handler.apply_servo_offset(int(channel_text), int(offset_text))
+                        return True
+                if text.startswith(CMD_SET_HEAD_OFFSET):
+                        payload = text[len(CMD_SET_HEAD_OFFSET):].split()[0]
+                        numbers = _offset_numbers(payload)
+                        if len(numbers) >= 14:
+                                report = cmd_handler.set_servo_offsets(numbers[:14])
+                        elif len(numbers) >= 2:
+                                report = cmd_handler.set_head_offsets(numbers[0], numbers[1])
+                        else:
+                                raise ValueError('need 2 or 14 offsets')
+                        tcpCliSock.send(report.encode())
+                        return True
+                if text.startswith(CMD_SET_HEAD_POS):
+                        payload = text[len(CMD_SET_HEAD_POS):].split()[0]
+                        channel_text, position_text = payload.split(',')[:2]
+                        # No reply: a slider must not be pulled back by its own echo.
+                        cmd_handler.set_head_servo(int(channel_text), int(position_text))
+                        return True
+        except (ValueError, IndexError) as error:
+                print(f"[GUIServer] Invalid head offset command '{data}': {error}")
+                return True
+        except Exception as error:
+                print(f"[GUIServer] Head offset command failed '{data}': {error}")
+                return True
+        return False
+
+
 def process_client_command(data):
         """Main command dispatcher - routes commands to appropriate handlers"""
         # Try each handler in order
+        if handle_head_offset_command(data):
+                return
         if handle_movement_command(data):
                 return
         if handle_camera_command(data):

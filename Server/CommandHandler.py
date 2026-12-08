@@ -160,6 +160,49 @@ class CommandHandler:
                 traceback.print_exc()
                 return False
     
+    # ==================== Head Offset ====================
+
+    def head_offset_report(self):
+        """Line for the GUI: saved offsets and the current pan/tilt position."""
+        if not MOVE_AVAILABLE:
+            return 'HEAD_OFFSET:15,0,315,200\n'
+        with self._lock:
+            return move.head_offset_report()
+
+    def set_head_offsets(self, pan, tilt):
+        """Store a camera correction and keep the leg offsets. Does not move."""
+        if not MOVE_AVAILABLE:
+            print(f"[CommandHandler] MOCK: set head offset pan={pan} tilt={tilt}")
+            return 'HEAD_OFFSET:' + ','.join(['0'] * 12 + ['15', '0'] + ['300'] * 12 + ['315', '200']) + '\n'
+        with self._lock:
+            move.set_head_offsets(pan, tilt)
+            return move.head_offset_report()
+
+    def set_servo_offsets(self, offsets):
+        """Store mount corrections for servos 0-13. Does not move them."""
+        if not MOVE_AVAILABLE:
+            print(f"[CommandHandler] MOCK: set servo offsets {offsets}")
+            return 'HEAD_OFFSET:' + ','.join(['0'] * 28) + '\n'
+        with self._lock:
+            move.set_servo_offsets(offsets)
+            return move.head_offset_report()
+
+    def apply_servo_offset(self, channel, offset):
+        """Apply one typed offset and move that servo to its corrected neutral."""
+        if not MOVE_AVAILABLE:
+            print(f"[CommandHandler] MOCK: apply offset channel={channel} offset={offset}")
+            return
+        with self._lock:
+            move.apply_servo_offset(channel, offset)
+
+    def set_head_servo(self, channel, position):
+        """Move one servo to an absolute test position. No status line."""
+        if not MOVE_AVAILABLE:
+            print(f"[CommandHandler] MOCK: set servo {channel}={position}")
+            return
+        with self._lock:
+            move.set_head_servo(channel, position)
+
     # ==================== Speed & Arc Control ====================
     
     def set_movement_speed(self, speed):

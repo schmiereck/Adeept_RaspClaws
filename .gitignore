@@ -12,4 +12,7 @@ __pycache__/
 venv/
 ENV/
 
+# Camera mount correction. Each Pi keeps its own copy; git pull must not overwrite it.
+Server/head_offset.json
+
 

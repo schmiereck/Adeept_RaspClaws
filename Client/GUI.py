@@ -11,6 +11,7 @@ from socket import *
 import time
 import threading as thread
 import tkinter as tk
+from tkinter import messagebox
 import subprocess
 from ip_utils import num_import, replace_num
 import sys
@@ -81,6 +82,26 @@ MPU_AVAILABLE = False
 
 video_thread_started = False  # Track if video thread was started (global)
 shutdown_requested = False  # Flag to signal application shutdown
+
+# Servo calibration. Null is the mechanical center before the mount offset.
+# (channel, label, null, pulse min, pulse max)
+SERVO_CALIB = (
+	(0, 'Links vorne vor/zurück', 300, 100, 520),
+	(1, 'Links vorne heben', 300, 100, 520),
+	(2, 'Links mitte vor/zurück', 300, 100, 520),
+	(3, 'Links mitte heben', 300, 100, 520),
+	(4, 'Links hinten vor/zurück', 300, 100, 520),
+	(5, 'Links hinten heben', 300, 100, 520),
+	(6, 'Rechts hinten vor/zurück', 300, 100, 520),
+	(7, 'Rechts hinten heben', 300, 100, 520),
+	(8, 'Rechts mitte vor/zurück', 300, 100, 520),
+	(9, 'Rechts mitte heben', 300, 100, 520),
+	(10, 'Rechts vorne vor/zurück', 300, 100, 520),
+	(11, 'Rechts vorne heben', 300, 100, 520),
+	(12, 'Kamera links/rechts', 300, 100, 500),
+	(13, 'Kamera hoch/runter', 200, 180, 500),
+)
+head_calib = None
 
 ########>>>>>VIDEO<<<<<########
 
@@ -352,8 +373,310 @@ def call_UDstop(event):
 	send_command(CMD_UD_STOP)
 
 
-def call_headhome(event):
+def call_headhome(event=None):
 	send_command(CMD_LOOK_HOME)
+
+
+def _parse_head_offset(text):
+	"""Last HEAD_OFFSET line: 14 offsets and 14 pulses, or the old 4-number head line."""
+	marker = STATUS_HEAD_OFFSET
+	found = None
+	start = 0
+	while True:
+		index = text.find(marker, start)
+		if index < 0:
+			return found
+		token = text[index + len(marker):].split()
+		parts = token[0].split(',') if token else []
+		numbers = []
+		valid = True
+		for part in parts:
+			if part == '':
+				continue
+			try:
+				numbers.append(int(part))
+			except ValueError:
+				valid = False
+				break
+		if valid and len(numbers) >= 28:
+			found = (numbers[:14], numbers[14:28])
+		elif valid and len(numbers) >= 4:
+			offsets = [None] * 14
+			positions = [None] * 14
+			offsets[12], offsets[13] = numbers[0], numbers[1]
+			positions[12], positions[13] = numbers[2], numbers[3]
+			found = (offsets, positions)
+		start = index + len(marker)
+
+
+def _set_entry_text(entry, value):
+	entry.delete(0, 'end')
+	entry.insert(0, str(int(value)))
+
+
+def _format_saved_offsets(offsets):
+	parts = []
+	for channel, label, _null, _low, _high in SERVO_CALIB:
+		value = offsets[channel] if channel < len(offsets) else None
+		if value is None or int(value) == 0:
+			continue
+		parts.append(f'{label} {int(value):+d}')
+	if not parts:
+		return 'Gespeichert auf dem Pi: alle Offsets 0'
+	return 'Gespeichert auf dem Pi: ' + ', '.join(parts)
+
+
+def apply_head_offset_report(offsets, positions):
+	"""Update the calibration dialog from the connection thread."""
+	def update():
+		dialog = head_calib
+		if dialog is None:
+			return
+		try:
+			if not dialog['win'].winfo_exists():
+				return
+		except tk.TclError:
+			return
+		dialog['apply'] = True
+		accept = dialog.get('accept_gen', 0)
+		for channel, position in enumerate(positions):
+			if position is None or channel in dialog['dragging']:
+				continue
+			if dialog['seen_gen'].get(channel, 0) > accept:
+				continue
+			dialog['vars'][channel].set(int(position))
+		if dialog.get('replace_entries'):
+			for channel, offset in enumerate(offsets):
+				if offset is not None:
+					_set_entry_text(dialog['entries'][channel], offset)
+			dialog['edited'].clear()
+			dialog['replace_entries'] = False
+		else:
+			for channel, offset in enumerate(offsets):
+				if offset is not None and channel not in dialog['edited']:
+					_set_entry_text(dialog['entries'][channel], offset)
+		dialog['saved'].config(text=_format_saved_offsets(offsets))
+		dialog['apply'] = False
+	try:
+		root.after(0, update)
+	except tk.TclError:
+		pass
+
+
+def _calib_send_position(channel):
+	dialog = head_calib
+	if dialog is None or dialog['apply']:
+		return
+	send_command(f'{CMD_SET_HEAD_POS}{channel},{int(dialog["vars"][channel].get())}')
+
+
+def _calib_slider_moved(channel, _value):
+	dialog = head_calib
+	if dialog is None or dialog['apply']:
+		return
+	dialog['move_gen'] += 1
+	dialog['seen_gen'][channel] = dialog['move_gen']
+	token = dialog['after'].get(channel)
+	if token is not None:
+		root.after_cancel(token)
+	dialog['after'][channel] = root.after(40, lambda channel=channel: _calib_send_position(channel))
+
+
+def _calib_from_slider(channel):
+	"""Copy the tested position into the offset field. The servo stays put."""
+	dialog = head_calib
+	if dialog is None:
+		return
+	_null = SERVO_CALIB[channel][2]
+	_set_entry_text(dialog['entries'][channel], int(dialog['vars'][channel].get()) - _null)
+	dialog['edited'].add(channel)
+
+
+def _calib_apply_offset(channel):
+	"""Move this servo to null plus the typed offset. Leave the field as entered."""
+	dialog = head_calib
+	if dialog is None:
+		return
+	try:
+		typed = int(dialog['entries'][channel].get().strip())
+	except ValueError:
+		dialog['saved'].config(text='Offset muss eine ganze Zahl sein.')
+		return
+	_label, _null, low, high = SERVO_CALIB[channel][1:]
+	clamped = max(low - _null, min(high - _null, typed))
+	dialog['edited'].add(channel)
+	dialog['move_gen'] += 1
+	dialog['seen_gen'][channel] = dialog['move_gen']
+	dialog['apply'] = True
+	dialog['vars'][channel].set(_null + clamped)
+	dialog['apply'] = False
+	send_command(f'{CMD_APPLY_SERVO_OFFSET}{channel},{typed}')
+
+
+def _calib_save():
+	dialog = head_calib
+	if dialog is None:
+		return
+	try:
+		values = [int(dialog['entries'][channel].get().strip()) for channel, *_rest in SERVO_CALIB]
+	except ValueError:
+		dialog['saved'].config(text='Jeder Offset muss eine ganze Zahl sein.')
+		return
+	dialog['replace_entries'] = True
+	dialog['accept_gen'] = dialog['move_gen']
+	send_command(CMD_SET_HEAD_OFFSET + ','.join(str(value) for value in values))
+
+
+def _calib_camera_home():
+	dialog = head_calib
+	if dialog is not None:
+		dialog['accept_gen'] = dialog['move_gen']
+	send_command(CMD_LOOK_HOME)
+
+
+def _calib_query():
+	dialog = head_calib
+	if dialog is not None:
+		dialog['accept_gen'] = dialog['move_gen']
+	send_command(CMD_HEAD_OFFSET_QUERY)
+
+
+def _calib_close():
+	global head_calib
+	dialog = head_calib
+	head_calib = None
+	if dialog is None:
+		return
+	for token in dialog['after'].values():
+		if token is not None:
+			try:
+				root.after_cancel(token)
+			except tk.TclError:
+				pass
+	try:
+		root.unbind_all('<MouseWheel>')
+	except tk.TclError:
+		pass
+	try:
+		dialog['win'].destroy()
+	except tk.TclError:
+		pass
+
+
+def _calib_wheel(event):
+	dialog = head_calib
+	if dialog is None:
+		return
+	dialog['canvas'].yview_scroll(int(-event.delta / 120), 'units')
+
+
+def open_head_calibration(event=None):
+	"""Dialog with a test slider and an offset field for every leg and the head."""
+	global head_calib
+	if ip_stu != 0 or not tcpClicSock:
+		messagebox.showinfo('Kalibrierung', 'Nicht verbunden. Bitte zuerst verbinden.')
+		return
+	if head_calib is not None:
+		try:
+			if head_calib['win'].winfo_exists():
+				head_calib['win'].lift()
+				_calib_query()
+				return
+		except tk.TclError:
+			head_calib = None
+
+	win = tk.Toplevel(root)
+	win.title('Kalibrierung Servos')
+	win.geometry('640x680')
+	win.configure(bg='#000000')
+	win.minsize(520, 420)
+	win.protocol('WM_DELETE_WINDOW', _calib_close)
+
+	head_calib = {
+		'win': win,
+		'apply': True,
+		'dragging': set(),
+		'edited': set(),
+		'after': {},
+		'vars': {},
+		'entries': {},
+		'move_gen': 0,
+		'seen_gen': {},
+		'accept_gen': 0,
+	}
+
+	intro = tk.Label(
+		win, justify='left', anchor='w', fg='#E1F5FE', bg='#000000', wraplength=600,
+		text='Der Slider setzt die Servoposition zum Testen.\n'
+		     'Als Offset überträgt diese Position ins Feld und lässt den Servo stehen.\n'
+		     'Übernehmen fährt den Servo auf Null plus den eingetragenen Offset. '
+		     'Der eingetragene Wert bleibt stehen.\n'
+		     'Speichern schreibt alle Felder auf den Pi und bewegt nichts. '
+		     'Beim Laufen gilt der Offset für das ganze Bein.')
+	intro.pack(fill='x', padx=12, pady=(12, 0))
+
+	outer = tk.Frame(win, bg='#000000')
+	outer.pack(fill='both', expand=True, padx=12, pady=(8, 0))
+	canvas = tk.Canvas(outer, bg='#000000', highlightthickness=0)
+	scroll = tk.Scrollbar(outer, orient='vertical', command=canvas.yview)
+	inner = tk.Frame(canvas, bg='#000000')
+	inner.bind('<Configure>', lambda _event: canvas.configure(scrollregion=canvas.bbox('all')))
+	canvas.create_window((0, 0), window=inner, anchor='nw')
+	canvas.configure(yscrollcommand=scroll.set)
+	canvas.pack(side='left', fill='both', expand=True)
+	scroll.pack(side='right', fill='y')
+	head_calib['canvas'] = canvas
+	win.bind_all('<MouseWheel>', _calib_wheel)
+
+	for channel, label, null, low, high in SERVO_CALIB:
+		variable = tk.IntVar(value=null + (15 if channel == 12 else 0))
+		head_calib['vars'][channel] = variable
+		head_calib['after'][channel] = None
+		frame = tk.Frame(inner, bg='#000000')
+		frame.pack(fill='x', pady=(0, 6))
+		tk.Label(
+			frame, text=f'{channel}  {label}    Null {null}',
+			fg='#E1F5FE', bg='#000000', anchor='w').pack(fill='x')
+		line = tk.Frame(frame, bg='#000000')
+		line.pack(fill='x')
+		scale = tk.Scale(
+			line, from_=low, to=high, orient='horizontal', variable=variable,
+			length=250, showvalue=True, width=12, sliderlength=18,
+			fg='#E1F5FE', bg='#0277BD', troughcolor='#212121', highlightthickness=0,
+			command=lambda value, channel=channel: _calib_slider_moved(channel, value))
+		scale.pack(side='left')
+		scale.bind('<ButtonPress-1>', lambda _event, channel=channel: head_calib and head_calib['dragging'].add(channel))
+		scale.bind('<ButtonRelease-1>', lambda _event, channel=channel: head_calib and head_calib['dragging'].discard(channel))
+		tk.Label(line, text='Offset', fg='#E1F5FE', bg='#000000').pack(side='left', padx=(8, 0))
+		entry = tk.Entry(line, width=6, fg='#E1F5FE', bg='#212121', insertbackground='#E1F5FE')
+		entry.pack(side='left', padx=4)
+		_set_entry_text(entry, 15 if channel == 12 else 0)
+		entry.bind('<KeyRelease>', lambda _event, channel=channel: head_calib and head_calib['edited'].add(channel))
+		head_calib['entries'][channel] = entry
+		tk.Button(
+			line, text='Als Offset', font=BTN_FONT, fg='#E1F5FE', bg='#0277BD', relief='ridge',
+			command=lambda channel=channel: _calib_from_slider(channel)).pack(side='left', padx=(0, 4))
+		tk.Button(
+			line, text='Übernehmen', font=BTN_FONT, fg='#E1F5FE', bg='#0277BD', relief='ridge',
+			command=lambda channel=channel: _calib_apply_offset(channel)).pack(side='left')
+
+	saved = tk.Label(win, text='Gespeichert auf dem Pi: wird gelesen …',
+	                 fg='#E1F5FE', bg='#000000', anchor='w', justify='left', wraplength=600)
+	saved.pack(fill='x', padx=12, pady=(8, 0))
+	head_calib['saved'] = saved
+	head_calib['apply'] = False
+
+	buttons = tk.Frame(win, bg='#000000')
+	buttons.pack(fill='x', padx=12, pady=12)
+	for text, command in (
+		('Kamera Home', _calib_camera_home),
+		('Speichern', _calib_save),
+		('Schließen', _calib_close),
+	):
+		tk.Button(buttons, text=text, width=14, font=BTN_FONT,
+		          fg='#E1F5FE', bg='#0277BD', relief='ridge',
+		          command=command).pack(side='left', padx=(0, 8))
+	_calib_query()
 
 
 # ==================== Mode Toggle Callbacks ====================
@@ -790,6 +1113,10 @@ def connection_thread():
 					connection_thread._first_info_logged = True
 
 			# Dispatch message to appropriate handler
+			head_report = _parse_head_offset(car_info)
+			if head_report is not None:
+				apply_head_offset_report(*head_report)
+
 			if STATUS_VIDEO_READY in car_info:
 				handle_video_ready()
 
@@ -1311,6 +1638,11 @@ def create_camera_control_buttons(root, color_text, color_btn):
 	Btn_left.place(x=330, y=300)
 	Btn_right.place(x=470, y=300)
 	Btn_home.place(x=400, y=300)
+
+	Btn_calib = tk.Button(root, width=16, text='Kalibrierung', font=BTN_FONT,
+	                      fg=color_text, bg=color_btn, relief='ridge',
+	                      command=open_head_calibration)
+	Btn_calib.place(x=330, y=372)
 
 	root.bind('<KeyPress-i>', _key(call_headup))
 	root.bind('<KeyRelease-i>', _key(call_UDstop))
