@@ -152,10 +152,12 @@ move_stu = 1
 # 12 and 13 are the camera. One Left click adds look_wiggle because
 # Left_Right_direction is 1. The file lives on the Pi and is not in git.
 HEAD_OFFSET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'head_offset.json')
-SERVO_CALIB_COUNT = 14
+SERVO_CALIB_COUNT = SERVO_CHANNEL_COUNT
 DEFAULT_PAN_OFFSET = look_wiggle
 DEFAULT_TILT_OFFSET = 0
 servo_offset = [0] * SERVO_CALIB_COUNT
+# (min, max) physical pulses. Defaults match the limits above until a file says otherwise.
+servo_stop = list(default_servo_stops())
 pan_offset = DEFAULT_PAN_OFFSET
 tilt_offset = DEFAULT_TILT_OFFSET
 
@@ -164,13 +166,19 @@ def _clamp_int(value, lo, hi):
     return max(lo, min(hi, int(value)))
 
 
-def _servo_bounds(channel):
-    """Hardware pulse limits and the mechanical null, before the mount offset."""
+def _channel_null(channel):
+    """Same centers as servo_null(). Kept on the Move constants so home stays one place."""
     if channel == 12:
-        return Left_Right_Min, Left_Right_Max, CAMERA_LEFT_RIGHT_DEFAULT
+        return CAMERA_LEFT_RIGHT_DEFAULT
     if channel == 13:
-        return Up_Down_Min, Up_Down_Max, CAMERA_UP_DOWN_DEFAULT
-    return 100, 520, LEG_SERVO_DEFAULT
+        return CAMERA_UP_DOWN_DEFAULT
+    return LEG_SERVO_DEFAULT
+
+
+def _servo_bounds(channel):
+    """Editable pulse limits and the mechanical null, before the mount offset."""
+    low, high = servo_stop[channel]
+    return low, high, _channel_null(channel)
 
 
 def _clamp_offset(channel, offset):
@@ -183,6 +191,22 @@ def _sync_head_names():
     global pan_offset, tilt_offset
     pan_offset = int(servo_offset[12])
     tilt_offset = int(servo_offset[13])
+
+
+def _sync_stop_names():
+    """look_up and look_left still read the camera limit names."""
+    global Left_Right_Min, Left_Right_Max, Up_Down_Min, Up_Down_Max
+    Left_Right_Min, Left_Right_Max = servo_stop[12]
+    Up_Down_Min, Up_Down_Max = servo_stop[13]
+
+
+def _install_stop(channel, low, high):
+    """Store one stop widened so this servo's neutral stays reachable."""
+    null = _channel_null(channel)
+    center = null + int(servo_offset[channel])
+    low, high = normalize_servo_stop(center, low, high)
+    servo_stop[channel] = (low, high)
+    return low, high
 
 
 def pan_home():
@@ -205,12 +229,15 @@ def _logical_pulse(channel, logical):
 
 
 def save_head_offsets():
-    """Write every servo offset next to this module so they survive a restart."""
+    """Write every servo offset and stop next to this module so they survive a restart."""
     _sync_head_names()
+    _sync_stop_names()
     payload = {
         'offsets': [int(value) for value in servo_offset],
         'pan': int(pan_offset),
         'tilt': int(tilt_offset),
+        'min': [int(servo_stop[channel][0]) for channel in range(SERVO_CALIB_COUNT)],
+        'max': [int(servo_stop[channel][1]) for channel in range(SERVO_CALIB_COUNT)],
     }
     temporary = HEAD_OFFSET_PATH + '.tmp'
     with open(temporary, 'w', encoding='utf-8') as handle:
@@ -227,34 +254,70 @@ def _apply_default_offsets():
     _sync_head_names()
 
 
+def _read_stored_stops(payload):
+    """Use saved stops when both lists are there. A file without them keeps the defaults."""
+    mins = payload.get('min') if isinstance(payload, dict) else None
+    maxes = payload.get('max') if isinstance(payload, dict) else None
+    if not (isinstance(mins, list) and isinstance(maxes, list)):
+        return False
+    if len(mins) < SERVO_CALIB_COUNT or len(maxes) < SERVO_CALIB_COUNT:
+        return False
+    for channel in range(SERVO_CALIB_COUNT):
+        _install_stop(channel, mins[channel], maxes[channel])
+    return True
+
+
 def load_head_offsets():
-    """Load servo offsets from the Pi. A missing file gets the one-click pan default."""
-    global servo_offset
+    """Load servo offsets from the Pi. A missing file gets the one-click pan default.
+
+    Stops are optional. A file that only has offsets is left untouched, so a
+    restart does not rewrite a calibration that was saved before stops existed.
+    A broken stop list is ignored and the offsets stay.
+    """
+    global servo_offset, servo_stop
     _apply_default_offsets()
+    servo_stop = list(default_servo_stops())
     try:
         with open(HEAD_OFFSET_PATH, 'r', encoding='utf-8') as handle:
             payload = json.load(handle)
-        stored = payload.get('offsets') if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            raise ValueError('offset file is not an object')
+        stored = payload.get('offsets')
         if isinstance(stored, list) and len(stored) >= SERVO_CALIB_COUNT:
             for channel in range(SERVO_CALIB_COUNT):
-                servo_offset[channel] = _clamp_offset(channel, stored[channel])
-        elif isinstance(payload, dict):
-            servo_offset[12] = _clamp_offset(12, payload.get('pan', servo_offset[12]))
-            servo_offset[13] = _clamp_offset(13, payload.get('tilt', servo_offset[13]))
+                servo_offset[channel] = int(stored[channel])
         else:
-            raise ValueError('offset file is not an object')
+            servo_offset[12] = int(payload.get('pan', servo_offset[12]))
+            servo_offset[13] = int(payload.get('tilt', servo_offset[13]))
     except (OSError, ValueError, TypeError, json.JSONDecodeError, AttributeError):
         _apply_default_offsets()
+        servo_stop = list(default_servo_stops())
         try:
             save_head_offsets()
         except OSError as error:
             print(f"[head] Could not write {HEAD_OFFSET_PATH}: {error}")
+        _sync_head_names()
+        _sync_stop_names()
+        print(f"[head] offsets={list(servo_offset)} stops={list(servo_stop)} file={HEAD_OFFSET_PATH}")
+        return
+    try:
+        _read_stored_stops(payload)
+    except (ValueError, TypeError, AttributeError) as error:
+        servo_stop = list(default_servo_stops())
+        print(f"[head] stop lists ignored, offsets kept: {error}")
+    for channel in range(SERVO_CALIB_COUNT):
+        servo_offset[channel] = _clamp_offset(channel, servo_offset[channel])
     _sync_head_names()
-    print(f"[head] offsets={list(servo_offset)} file={HEAD_OFFSET_PATH}")
+    _sync_stop_names()
+    print(f"[head] offsets={list(servo_offset)} stops={list(servo_stop)} file={HEAD_OFFSET_PATH}")
 
 
 def set_servo_offsets(offsets):
-    """Store the mount correction for servos 0-13. Does not move them."""
+    """Store the mount correction for servos 0-13. Does not move them.
+
+    The current stops stay as they are and are written with the offsets,
+    so a later save does not drop stops that were already stored.
+    """
     global servo_offset
     values = list(offsets)
     if len(values) < SERVO_CALIB_COUNT:
@@ -264,6 +327,62 @@ def set_servo_offsets(offsets):
     _sync_head_names()
     save_head_offsets()
     print(f"[head] saved offsets={list(servo_offset)}")
+    return list(servo_offset)
+
+
+def _raw_physical_position(channel):
+    """Pulse last commanded, before the stop clamps it."""
+    if channel == 12:
+        return int(Left_Right_input)
+    if channel == 13:
+        return int(Up_Down_input)
+    return int(servo_current_pos[channel]) + int(servo_offset[channel])
+
+
+def _enforce_stop(channel):
+    """Move one servo onto its stop when it is standing outside. Skip if already inside."""
+    if pwm is None:
+        return
+    low, high, _null = _servo_bounds(channel)
+    current = _raw_physical_position(channel)
+    if low <= current <= high:
+        return
+    edge = low if current < low else high
+    set_head_servo(channel, edge)
+
+
+def set_servo_stop(channel, low, high):
+    """Use this stop now. The file is written only by Speichern.
+
+    The servo moves when its current pulse is outside the new stop.
+    """
+    channel = int(channel)
+    if channel < 0 or channel > 13:
+        raise ValueError(f'servo channel must be 0-13, got {channel}')
+    low, high = _install_stop(channel, low, high)
+    _sync_stop_names()
+    _enforce_stop(channel)
+    print(f"[head] stop channel={channel} min={low} max={high}")
+    return low, high
+
+
+def set_servo_calibration(offsets, mins, maxes):
+    """Store offsets and stops together. Move a servo only if it is outside its stop."""
+    values = list(offsets)
+    low_values = list(mins)
+    high_values = list(maxes)
+    if len(values) < SERVO_CALIB_COUNT or len(low_values) < SERVO_CALIB_COUNT or len(high_values) < SERVO_CALIB_COUNT:
+        raise ValueError('need 14 offsets, 14 mins and 14 maxes')
+    for channel in range(SERVO_CALIB_COUNT):
+        servo_offset[channel] = int(values[channel])
+        _install_stop(channel, low_values[channel], high_values[channel])
+        servo_offset[channel] = _clamp_offset(channel, servo_offset[channel])
+    _sync_head_names()
+    _sync_stop_names()
+    save_head_offsets()
+    for channel in range(SERVO_CALIB_COUNT):
+        _enforce_stop(channel)
+    print(f"[head] saved offsets={list(servo_offset)} stops={list(servo_stop)}")
     return list(servo_offset)
 
 
@@ -339,10 +458,12 @@ def _physical_position(channel):
 
 
 def head_offset_report():
-    """Offsets for servos 0-13, then their current pulses."""
+    """Offsets, current pulses, then min and max for servos 0-13."""
     offsets = ','.join(str(int(servo_offset[channel])) for channel in range(SERVO_CALIB_COUNT))
     pulses = ','.join(str(_physical_position(channel)) for channel in range(SERVO_CALIB_COUNT))
-    return f'HEAD_OFFSET:{offsets},{pulses}\n'
+    mins = ','.join(str(int(servo_stop[channel][0])) for channel in range(SERVO_CALIB_COUNT))
+    maxes = ','.join(str(int(servo_stop[channel][1])) for channel in range(SERVO_CALIB_COUNT))
+    return f'HEAD_OFFSET:{offsets},{pulses},{mins},{maxes}\n'
 
 
 load_head_offsets()

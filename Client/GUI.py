@@ -19,6 +19,7 @@ import os
 # Add parent directory to path to import protocol module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from protocol import *
+import gait_calib
 try:
 	import cv2
 except Exception as e:
@@ -84,24 +85,33 @@ video_thread_started = False  # Track if video thread was started (global)
 shutdown_requested = False  # Flag to signal application shutdown
 
 # Servo calibration. Null is the mechanical center before the mount offset.
-# (channel, label, null, pulse min, pulse max)
-SERVO_CALIB = (
-	(0, 'Links vorne vor/zurück', 300, 100, 520),
-	(1, 'Links vorne heben', 300, 100, 520),
-	(2, 'Links mitte vor/zurück', 300, 100, 520),
-	(3, 'Links mitte heben', 300, 100, 520),
-	(4, 'Links hinten vor/zurück', 300, 100, 520),
-	(5, 'Links hinten heben', 300, 100, 520),
-	(6, 'Rechts hinten vor/zurück', 300, 100, 520),
-	(7, 'Rechts hinten heben', 300, 100, 520),
-	(8, 'Rechts mitte vor/zurück', 300, 100, 520),
-	(9, 'Rechts mitte heben', 300, 100, 520),
-	(10, 'Rechts vorne vor/zurück', 300, 100, 520),
-	(11, 'Rechts vorne heben', 300, 100, 520),
-	(12, 'Kamera links/rechts', 300, 100, 500),
-	(13, 'Kamera hoch/runter', 200, 165, 270),
+# Pulse limits come from default_servo_stops(), so the dialog and the server match.
+_SERVO_LABELS = (
+	'Links vorne vor/zurück',
+	'Links vorne heben',
+	'Links mitte vor/zurück',
+	'Links mitte heben',
+	'Links hinten vor/zurück',
+	'Links hinten heben',
+	'Rechts hinten vor/zurück',
+	'Rechts hinten heben',
+	'Rechts mitte vor/zurück',
+	'Rechts mitte heben',
+	'Rechts vorne vor/zurück',
+	'Rechts vorne heben',
+	'Kamera links/rechts',
+	'Kamera hoch/runter',
+)
+_DEFAULT_STOPS = default_servo_stops()
+SERVO_CALIB = tuple(
+	(channel, _SERVO_LABELS[channel], servo_null(channel),
+	 _DEFAULT_STOPS[channel][0], _DEFAULT_STOPS[channel][1])
+	for channel in range(len(_SERVO_LABELS))
 )
 head_calib = None
+gait_run_active = False
+gait_calib_sink = None
+gait_calib_dialog = None
 
 ########>>>>>VIDEO<<<<<########
 
@@ -205,9 +215,16 @@ def _key(callback):
 	return handler
 
 
+def _user_motion_blocked():
+	"""True while the gait search owns the legs. Keys and the speed slider wait."""
+	return gait_run_active
+
+
 def send_movement_command(command, state_var_name, state_value=1):
 	"""Send movement command and update state variable"""
 	global c_f_stu, c_b_stu, c_l_stu, c_r_stu, c_ls_stu, c_rs_stu, c_bla_stu, c_bra_stu, c_strafe_l_stu, c_strafe_r_stu
+	if _user_motion_blocked():
+		return
 
 	state_dict = {
 		'c_f_stu': lambda: globals().update({'c_f_stu': state_value}),
@@ -231,6 +248,8 @@ def send_movement_command(command, state_var_name, state_value=1):
 def on_speed_change(value):
 	"""Handle speed slider value change"""
 	global current_speed, speed_value_label_widget
+	if _user_motion_blocked():
+		return
 
 	speed = int(float(value))
 	current_speed = speed
@@ -314,6 +333,8 @@ def call_StrafeRight(event):
 def call_DS(event):
 	"""Direction Stop"""
 	global DS_stu
+	if _user_motion_blocked():
+		return
 	send_command(CMD_DIRECTION_STOP)
 	DS_stu = 0
 
@@ -321,6 +342,8 @@ def call_DS(event):
 def call_TS(event):
 	"""Turn Stop"""
 	global TS_stu
+	if _user_motion_blocked():
+		return
 	send_command(CMD_TURN_STOP)
 	TS_stu = 0
 
@@ -328,6 +351,8 @@ def call_TS(event):
 def call_FB_stop(event):
 	"""Stop forward/backward movement"""
 	global c_f_stu, c_b_stu
+	if _user_motion_blocked():
+		return
 	c_f_stu = 0
 	c_b_stu = 0
 	send_command(CMD_DIRECTION_STOP)
@@ -336,6 +361,8 @@ def call_FB_stop(event):
 def call_Turn_stop(event):
 	"""Stop turning movement"""
 	global c_l_stu, c_r_stu, c_ls_stu, c_rs_stu, c_bla_stu, c_bra_stu, c_strafe_l_stu, c_strafe_r_stu
+	if _user_motion_blocked():
+		return
 	c_l_stu = 0
 	c_r_stu = 0
 	c_ls_stu = 0
@@ -378,7 +405,11 @@ def call_headhome(event=None):
 
 
 def _parse_head_offset(text):
-	"""Last HEAD_OFFSET line: 14 offsets and 14 pulses, or the old 4-number head line."""
+	"""Last HEAD_OFFSET line.
+
+	56 numbers are offsets, pulses, mins and maxes. 28 numbers are the older
+	offsets-and-pulses line. 4 numbers are the old camera-only line.
+	"""
 	marker = STATUS_HEAD_OFFSET
 	found = None
 	start = 0
@@ -398,7 +429,10 @@ def _parse_head_offset(text):
 			except ValueError:
 				valid = False
 				break
-		if valid and len(numbers) >= 28:
+		if valid and len(numbers) >= 56:
+			stops = list(zip(numbers[28:42], numbers[42:56]))
+			found = (numbers[:14], numbers[14:28], stops)
+		elif valid and len(numbers) >= 28:
 			found = (numbers[:14], numbers[14:28])
 		elif valid and len(numbers) >= 4:
 			offsets = [None] * 14
@@ -414,7 +448,7 @@ def _set_entry_text(entry, value):
 	entry.insert(0, str(int(value)))
 
 
-def _format_saved_offsets(offsets):
+def _format_saved_offsets(offsets, stops=None):
 	parts = []
 	for channel, label, _null, _low, _high in SERVO_CALIB:
 		value = offsets[channel] if channel < len(offsets) else None
@@ -422,11 +456,41 @@ def _format_saved_offsets(offsets):
 			continue
 		parts.append(f'{label} {int(value):+d}')
 	if not parts:
-		return 'Gespeichert auf dem Pi: alle Offsets 0'
-	return 'Gespeichert auf dem Pi: ' + ', '.join(parts)
+		text = 'Gespeichert auf dem Pi: alle Offsets 0'
+	else:
+		text = 'Gespeichert auf dem Pi: ' + ', '.join(parts)
+	if not stops:
+		return text
+	changed = []
+	for channel, label, _null, default_low, default_high in SERVO_CALIB:
+		if channel >= len(stops) or stops[channel] is None:
+			continue
+		low, high = stops[channel]
+		if (int(low), int(high)) != (default_low, default_high):
+			changed.append(f'{label} {int(low)}–{int(high)}')
+	if changed:
+		text += ' | Anschlag: ' + ', '.join(changed)
+	return text
 
 
-def apply_head_offset_report(offsets, positions):
+def _calib_set_scale_range(channel, low, high):
+	"""Point the slider at a new stop. The value is moved inside before the range shrinks."""
+	dialog = head_calib
+	low, high = int(low), int(high)
+	if low > high:
+		low, high = high, low
+	scale = dialog['scales'][channel]
+	variable = dialog['vars'][channel]
+	current_from = int(float(scale.cget('from')))
+	current_to = int(float(scale.cget('to')))
+	scale.configure(from_=min(current_from, low), to=max(current_to, high))
+	current = int(variable.get())
+	if current < low or current > high:
+		variable.set(low if current < low else high)
+	scale.configure(from_=low, to=high)
+
+
+def apply_head_offset_report(offsets, positions, stops=None):
 	"""Update the calibration dialog from the connection thread."""
 	def update():
 		dialog = head_calib
@@ -439,23 +503,42 @@ def apply_head_offset_report(offsets, positions):
 			return
 		dialog['apply'] = True
 		accept = dialog.get('accept_gen', 0)
+		replace = dialog.get('replace_entries')
+		if stops and 'scales' in dialog:
+			for channel, pair in enumerate(stops):
+				if pair is None:
+					continue
+				if not replace and channel in dialog.get('stop_edited', ()):
+					continue
+				low, high = pair
+				_set_entry_text(dialog['stop_min'][channel], low)
+				_set_entry_text(dialog['stop_max'][channel], high)
+				_calib_set_scale_range(channel, low, high)
 		for channel, position in enumerate(positions):
 			if position is None or channel in dialog['dragging']:
 				continue
 			if dialog['seen_gen'].get(channel, 0) > accept:
 				continue
-			dialog['vars'][channel].set(int(position))
-		if dialog.get('replace_entries'):
+			if channel not in dialog['vars']:
+				continue
+			position = int(position)
+			if 'scales' in dialog:
+				low = int(float(dialog['scales'][channel].cget('from')))
+				high = int(float(dialog['scales'][channel].cget('to')))
+				position = max(low, min(high, position))
+			dialog['vars'][channel].set(position)
+		if replace:
 			for channel, offset in enumerate(offsets):
-				if offset is not None:
+				if offset is not None and channel in dialog['entries']:
 					_set_entry_text(dialog['entries'][channel], offset)
 			dialog['edited'].clear()
+			dialog.get('stop_edited', set()).clear()
 			dialog['replace_entries'] = False
 		else:
 			for channel, offset in enumerate(offsets):
-				if offset is not None and channel not in dialog['edited']:
+				if offset is not None and channel not in dialog['edited'] and channel in dialog['entries']:
 					_set_entry_text(dialog['entries'][channel], offset)
-		dialog['saved'].config(text=_format_saved_offsets(offsets))
+		dialog['saved'].config(text=_format_saved_offsets(offsets, stops))
 		dialog['apply'] = False
 	try:
 		root.after(0, update)
@@ -492,6 +575,12 @@ def _calib_from_slider(channel):
 	dialog['edited'].add(channel)
 
 
+def _calib_note(text):
+	dialog = head_calib
+	if dialog is not None and 'note' in dialog:
+		dialog['note'].config(text=text)
+
+
 def _calib_apply_offset(channel):
 	"""Move this servo to null plus the typed offset. Leave the field as entered."""
 	dialog = head_calib
@@ -500,17 +589,50 @@ def _calib_apply_offset(channel):
 	try:
 		typed = int(dialog['entries'][channel].get().strip())
 	except ValueError:
-		dialog['saved'].config(text='Offset muss eine ganze Zahl sein.')
+		_calib_note('Offset muss eine ganze Zahl sein.')
 		return
-	_label, _null, low, high = SERVO_CALIB[channel][1:]
-	clamped = max(low - _null, min(high - _null, typed))
+	_label, null, _low, _high = SERVO_CALIB[channel][1:]
+	scale = dialog['scales'][channel]
+	low = int(float(scale.cget('from')))
+	high = int(float(scale.cget('to')))
+	clamped = max(low - null, min(high - null, typed))
 	dialog['edited'].add(channel)
 	dialog['move_gen'] += 1
 	dialog['seen_gen'][channel] = dialog['move_gen']
 	dialog['apply'] = True
-	dialog['vars'][channel].set(_null + clamped)
+	dialog['vars'][channel].set(null + clamped)
 	dialog['apply'] = False
 	send_command(f'{CMD_APPLY_SERVO_OFFSET}{channel},{typed}')
+
+
+def _calib_apply_stop(channel):
+	"""Use the typed stop now. Speichern is what writes it to the Pi."""
+	dialog = head_calib
+	if dialog is None:
+		return
+	try:
+		typed_low = int(dialog['stop_min'][channel].get().strip())
+		typed_high = int(dialog['stop_max'][channel].get().strip())
+	except ValueError:
+		_calib_note('Anschlag muss aus ganzen Zahlen bestehen.')
+		return
+	null = SERVO_CALIB[channel][2]
+	try:
+		offset = int(dialog['entries'][channel].get().strip())
+	except ValueError:
+		offset = 0
+	low, high = normalize_servo_stop(null + offset, typed_low, typed_high)
+	dialog['apply'] = True
+	_set_entry_text(dialog['stop_min'][channel], low)
+	_set_entry_text(dialog['stop_max'][channel], high)
+	dialog['stop_edited'].discard(channel)
+	_calib_set_scale_range(channel, low, high)
+	dialog['apply'] = False
+	if (low, high) != (typed_low, typed_high):
+		_calib_note('Anschlag angepasst, damit die Nullstellung erreichbar bleibt (100 bis 520).')
+	else:
+		_calib_note('Anschlag gesetzt. Speichern schreibt ihn auf den Pi.')
+	send_command(f'{CMD_SET_SERVO_STOP}{channel},{low},{high}')
 
 
 def _calib_save():
@@ -518,13 +640,16 @@ def _calib_save():
 	if dialog is None:
 		return
 	try:
-		values = [int(dialog['entries'][channel].get().strip()) for channel, *_rest in SERVO_CALIB]
+		offsets = [int(dialog['entries'][channel].get().strip()) for channel, *_rest in SERVO_CALIB]
+		mins = [int(dialog['stop_min'][channel].get().strip()) for channel, *_rest in SERVO_CALIB]
+		maxes = [int(dialog['stop_max'][channel].get().strip()) for channel, *_rest in SERVO_CALIB]
 	except ValueError:
-		dialog['saved'].config(text='Jeder Offset muss eine ganze Zahl sein.')
+		_calib_note('Offset und Anschlag müssen ganze Zahlen sein.')
 		return
 	dialog['replace_entries'] = True
 	dialog['accept_gen'] = dialog['move_gen']
-	send_command(CMD_SET_HEAD_OFFSET + ','.join(str(value) for value in values))
+	_calib_note('Speichern schreibt Offsets und Anschläge. Ein Servo fährt nur, wenn er außerhalb steht.')
+	send_command(CMD_SET_HEAD_OFFSET + ','.join(str(value) for value in offsets + mins + maxes))
 
 
 def _calib_camera_home():
@@ -573,6 +698,9 @@ def _calib_wheel(event):
 def open_head_calibration(event=None):
 	"""Dialog with a test slider and an offset field for every leg and the head."""
 	global head_calib
+	if gait_run_active:
+		messagebox.showinfo('Kalibrierung', 'Die Gang-Kalibrierung läuft noch.')
+		return
 	if ip_stu != 0 or not tcpClicSock:
 		messagebox.showinfo('Kalibrierung', 'Nicht verbunden. Bitte zuerst verbinden.')
 		return
@@ -597,9 +725,13 @@ def open_head_calibration(event=None):
 		'apply': True,
 		'dragging': set(),
 		'edited': set(),
+		'stop_edited': set(),
 		'after': {},
 		'vars': {},
 		'entries': {},
+		'scales': {},
+		'stop_min': {},
+		'stop_max': {},
 		'move_gen': 0,
 		'seen_gen': {},
 		'accept_gen': 0,
@@ -611,8 +743,9 @@ def open_head_calibration(event=None):
 		     'Als Offset überträgt diese Position ins Feld und lässt den Servo stehen.\n'
 		     'Übernehmen fährt den Servo auf Null plus den eingetragenen Offset. '
 		     'Der eingetragene Wert bleibt stehen.\n'
-		     'Speichern schreibt alle Felder auf den Pi und bewegt nichts. '
-		     'Beim Laufen gilt der Offset für das ganze Bein.')
+		     'Anschlag begrenzt den Puls. Setzen gilt sofort. '
+		     'Speichern schreibt Offsets und Anschläge auf den Pi. '
+		     'Ein Servo bewegt sich nur, wenn er außerhalb des neuen Anschlags steht.')
 	intro.pack(fill='x', padx=12, pady=(12, 0))
 
 	outer = tk.Frame(win, bg='#000000')
@@ -647,6 +780,7 @@ def open_head_calibration(event=None):
 		scale.pack(side='left')
 		scale.bind('<ButtonPress-1>', lambda _event, channel=channel: head_calib and head_calib['dragging'].add(channel))
 		scale.bind('<ButtonRelease-1>', lambda _event, channel=channel: head_calib and head_calib['dragging'].discard(channel))
+		head_calib['scales'][channel] = scale
 		tk.Label(line, text='Offset', fg='#E1F5FE', bg='#000000').pack(side='left', padx=(8, 0))
 		entry = tk.Entry(line, width=6, fg='#E1F5FE', bg='#212121', insertbackground='#E1F5FE')
 		entry.pack(side='left', padx=4)
@@ -659,10 +793,30 @@ def open_head_calibration(event=None):
 		tk.Button(
 			line, text='Übernehmen', font=BTN_FONT, fg='#E1F5FE', bg='#0277BD', relief='ridge',
 			command=lambda channel=channel: _calib_apply_offset(channel)).pack(side='left')
+		stop_line = tk.Frame(frame, bg='#000000')
+		stop_line.pack(fill='x', pady=(2, 0))
+		tk.Label(stop_line, text='Anschlag', fg='#E1F5FE', bg='#000000').pack(side='left')
+		stop_min = tk.Entry(stop_line, width=6, fg='#E1F5FE', bg='#212121', insertbackground='#E1F5FE')
+		stop_min.pack(side='left', padx=(6, 0))
+		_set_entry_text(stop_min, low)
+		stop_min.bind('<KeyRelease>', lambda _event, channel=channel: head_calib and head_calib['stop_edited'].add(channel))
+		tk.Label(stop_line, text='bis', fg='#E1F5FE', bg='#000000').pack(side='left', padx=4)
+		stop_max = tk.Entry(stop_line, width=6, fg='#E1F5FE', bg='#212121', insertbackground='#E1F5FE')
+		stop_max.pack(side='left')
+		_set_entry_text(stop_max, high)
+		stop_max.bind('<KeyRelease>', lambda _event, channel=channel: head_calib and head_calib['stop_edited'].add(channel))
+		head_calib['stop_min'][channel] = stop_min
+		head_calib['stop_max'][channel] = stop_max
+		tk.Button(
+			stop_line, text='Setzen', font=BTN_FONT, fg='#E1F5FE', bg='#0277BD', relief='ridge',
+			command=lambda channel=channel: _calib_apply_stop(channel)).pack(side='left', padx=(8, 0))
 
+	note = tk.Label(win, text='', fg='#E1F5FE', bg='#000000', anchor='w', justify='left', wraplength=600)
+	note.pack(fill='x', padx=12, pady=(8, 0))
+	head_calib['note'] = note
 	saved = tk.Label(win, text='Gespeichert auf dem Pi: wird gelesen …',
 	                 fg='#E1F5FE', bg='#000000', anchor='w', justify='left', wraplength=600)
-	saved.pack(fill='x', padx=12, pady=(8, 0))
+	saved.pack(fill='x', padx=12, pady=(4, 0))
 	head_calib['saved'] = saved
 	head_calib['apply'] = False
 
@@ -1087,6 +1241,27 @@ def handle_camera_pause_status(paused):
 		print(f"Camera pause state received: {'PAUSED' if paused else 'ACTIVE'} (button not ready yet) - {e}")
 
 
+def _feed_gait_calib(text):
+	"""Hand gyro samples and offset replies to a running gait search."""
+	sink = gait_calib_sink
+	if sink is None or not text:
+		return
+	now = time.time()
+	for line in text.splitlines():
+		report = _parse_head_offset(line)
+		if report is not None and report[0][0] is not None:
+			sink.offsets(report[0])
+		marker = line.rfind('G:')
+		if marker < 0:
+			continue
+		try:
+			gyro_part, _accel = line[marker:].split(' A:', 1)
+			gyro_x, gyro_y, _gyro_z = (float(value) for value in gyro_part[2:].split(','))
+		except ValueError:
+			continue
+		sink.gyro(now, gyro_x, gyro_y)
+
+
 # ==================== Connection Thread ====================
 def connection_thread():
 	"""Main connection thread - receives and processes messages from server"""
@@ -1111,6 +1286,8 @@ def connection_thread():
 				if not hasattr(connection_thread, '_first_info_logged'):
 					print(f"[DEBUG] First INFO received: {car_info[:50]}...")
 					connection_thread._first_info_logged = True
+
+			_feed_gait_calib(car_info)
 
 			# Dispatch message to appropriate handler
 			head_report = _parse_head_offset(car_info)
@@ -1624,6 +1801,167 @@ def create_movement_buttons(root, color_text, color_btn):
 	Btn_RightSide.bind('<ButtonRelease-1>', call_Turn_stop)
 
 
+def _gait_log(dialog, text):
+	def append():
+		try:
+			if not dialog['win'].winfo_exists():
+				return
+			dialog['log'].insert('end', text + '\n')
+			dialog['log'].see('end')
+		except tk.TclError:
+			pass
+	try:
+		root.after(0, append)
+	except tk.TclError:
+		pass
+
+
+def _gait_finish(dialog, text):
+	def update():
+		try:
+			if not dialog['win'].winfo_exists():
+				return
+			dialog['status'].config(text=text)
+			dialog['start'].config(state='normal')
+			dialog['abort'].config(state='disabled')
+			if dialog.get('close_requested'):
+				dialog['win'].destroy()
+		except tk.TclError:
+			pass
+	try:
+		root.after(0, update)
+	except tk.TclError:
+		pass
+
+
+def _gait_worker(dialog, job):
+	global gait_run_active, gait_calib_sink
+	sink = gait_calib.StreamSink()
+	gait_calib_sink = sink
+	try:
+		outcome = gait_calib.run_session(
+			send_command,
+			sink,
+			lambda: job['abort'],
+			lambda text: _gait_log(dialog, text),
+			bool(servo_standby_state),
+			current_speed,
+		)
+		if outcome.get('saved') and outcome.get('full'):
+			parts = []
+			for channel, label, *_rest in SERVO_CALIB:
+				if channel not in gait_calib.HEIGHT_CHANNELS:
+					continue
+				parts.append(f'{label} {int(outcome["full"][channel]):+d}')
+			_gait_log(dialog, 'Gespeichert: ' + ', '.join(parts))
+			_gait_finish(dialog, 'Fertig, gespeichert')
+		elif outcome.get('aborted'):
+			_gait_finish(dialog, 'Abgebrochen')
+		else:
+			_gait_finish(dialog, 'Fertig, nichts geändert')
+	except Exception as error:
+		_gait_log(dialog, f'Fehler: {error}')
+		_gait_finish(dialog, 'Fehler')
+	finally:
+		gait_calib_sink = None
+		gait_run_active = False
+		job['running'] = False
+
+
+def _gait_start(dialog):
+	global gait_run_active
+	if dialog['job']['running']:
+		return
+	if ip_stu != 0 or not tcpClicSock:
+		dialog['status'].config(text='Nicht verbunden')
+		return
+	if head_calib is not None:
+		try:
+			if head_calib['win'].winfo_exists():
+				dialog['status'].config(text='Bitte zuerst Kalibrierung schließen')
+				return
+		except tk.TclError:
+			pass
+	dialog['job']['abort'] = False
+	dialog['job']['running'] = True
+	gait_run_active = True
+	dialog['start'].config(state='disabled')
+	dialog['abort'].config(state='normal')
+	dialog['status'].config(text='Läuft. Tasten fürs Laufen sind gesperrt.')
+	dialog['log'].insert('end', 'Start. Etwa 4 bis 7 Minuten.\n')
+	thread.Thread(target=_gait_worker, args=(dialog, dialog['job']), daemon=True).start()
+
+
+def _gait_abort(dialog):
+	dialog['job']['abort'] = True
+	dialog['status'].config(text='Stoppe…')
+
+
+def _gait_close(dialog):
+	if dialog['job']['running']:
+		dialog['job']['abort'] = True
+		dialog['close_requested'] = True
+		dialog['status'].config(text='Stoppe, dann schließt das Fenster…')
+		return
+	try:
+		dialog['win'].destroy()
+	except tk.TclError:
+		pass
+
+
+def open_gait_calibration(event=None):
+	"""Walk forward and back and keep a calmer height offset, if one repeats."""
+	global gait_calib_dialog
+	if ip_stu != 0 or not tcpClicSock:
+		messagebox.showinfo('Gang-Kalibrierung', 'Nicht verbunden. Bitte zuerst verbinden.')
+		return
+	existing = gait_calib_dialog
+	if existing is not None:
+		try:
+			if existing['win'].winfo_exists():
+				existing['win'].lift()
+				return
+		except tk.TclError:
+			gait_calib_dialog = None
+
+	win = tk.Toplevel(root)
+	win.title('Gang-Kalibrierung')
+	win.geometry('520x460')
+	win.configure(bg='#212121')
+	text = dict(bg='#212121', fg='#FFFFFF', font=BTN_FONT, justify='left', anchor='w')
+	tk.Label(
+		win,
+		text='Der Roboter läuft mehrfach etwa einen Meter vor und zurück.\n'
+		     'Geändert werden nur die sechs Höhen-Offsets.\n'
+		     'Gespeichert wird nur, wenn eine Wiederholung deutlich ruhiger ist.',
+		**text,
+	).pack(fill='x', padx=12, pady=(12, 6))
+	status = tk.Label(win, text='Bereit', **text)
+	status.pack(fill='x', padx=12)
+	log = tk.Text(win, height=16, width=62, bg='#111111', fg='#E0E0E0',
+	              font=('Consolas', 9), relief='flat')
+	log.pack(fill='both', expand=True, padx=12, pady=8)
+	buttons = tk.Frame(win, bg='#212121')
+	buttons.pack(fill='x', padx=12, pady=(0, 12))
+	dialog = {
+		'win': win,
+		'status': status,
+		'log': log,
+		'job': {'abort': False, 'running': False},
+		'close_requested': False,
+	}
+	start = tk.Button(buttons, text='Start', font=BTN_FONT, width=12,
+	                  command=lambda: _gait_start(dialog))
+	abort = tk.Button(buttons, text='Abbrechen', font=BTN_FONT, width=12,
+	                  state='disabled', command=lambda: _gait_abort(dialog))
+	start.pack(side='left')
+	abort.pack(side='left', padx=8)
+	dialog['start'] = start
+	dialog['abort'] = abort
+	win.protocol('WM_DELETE_WINDOW', lambda: _gait_close(dialog))
+	gait_calib_dialog = dialog
+
+
 def create_camera_control_buttons(root, color_text, color_btn):
 	"""Create camera control buttons (pan/tilt)"""
 	cam = dict(width=9, font=BTN_FONT, fg=color_text, bg=color_btn, relief='ridge')
@@ -1643,6 +1981,12 @@ def create_camera_control_buttons(root, color_text, color_btn):
 	                      fg=color_text, bg=color_btn, relief='ridge',
 	                      command=open_head_calibration)
 	Btn_calib.place(x=330, y=372)
+
+	Btn_gait = tk.Button(root, width=10, text='Gang [U]', font=BTN_FONT,
+	                     fg=color_text, bg=color_btn, relief='ridge',
+	                     command=open_gait_calibration)
+	Btn_gait.place(x=468, y=372)
+	root.bind('<KeyPress-u>', _key(open_gait_calibration))
 
 	root.bind('<KeyPress-i>', _key(call_headup))
 	root.bind('<KeyRelease-i>', _key(call_UDstop))

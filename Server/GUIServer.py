@@ -578,15 +578,24 @@ def handle_head_offset_command(data):
                         # No reply: the typed offset must stay in the field.
                         cmd_handler.apply_servo_offset(int(channel_text), int(offset_text))
                         return True
+                if text.startswith(CMD_SET_SERVO_STOP):
+                        payload = text[len(CMD_SET_SERVO_STOP):].split()[0]
+                        channel_text, low_text, high_text = payload.split(',')[:3]
+                        report = cmd_handler.set_servo_stop(int(channel_text), int(low_text), int(high_text))
+                        tcpCliSock.send(report.encode())
+                        return True
                 if text.startswith(CMD_SET_HEAD_OFFSET):
                         payload = text[len(CMD_SET_HEAD_OFFSET):].split()[0]
                         numbers = _offset_numbers(payload)
-                        if len(numbers) >= 14:
+                        if len(numbers) >= 42:
+                                report = cmd_handler.set_servo_calibration(
+                                        numbers[:14], numbers[14:28], numbers[28:42])
+                        elif len(numbers) >= 14:
                                 report = cmd_handler.set_servo_offsets(numbers[:14])
                         elif len(numbers) >= 2:
                                 report = cmd_handler.set_head_offsets(numbers[0], numbers[1])
                         else:
-                                raise ValueError('need 2 or 14 offsets')
+                                raise ValueError('need 2, 14 or 42 calibration numbers')
                         tcpCliSock.send(report.encode())
                         return True
                 if text.startswith(CMD_SET_HEAD_POS):

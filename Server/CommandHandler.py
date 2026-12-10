@@ -203,6 +203,24 @@ class CommandHandler:
         with self._lock:
             move.set_head_servo(channel, position)
 
+    def set_servo_stop(self, channel, low, high):
+        """Apply one stop in memory and move that servo only if it is outside."""
+        if not MOVE_AVAILABLE:
+            print(f"[CommandHandler] MOCK: set stop channel={channel} {low}..{high}")
+            return self.head_offset_report()
+        with self._lock:
+            move.set_servo_stop(channel, low, high)
+            return move.head_offset_report()
+
+    def set_servo_calibration(self, offsets, mins, maxes):
+        """Store offsets and stops. Move a servo only when it stands outside."""
+        if not MOVE_AVAILABLE:
+            print(f"[CommandHandler] MOCK: set calibration offsets={offsets}")
+            return self.head_offset_report()
+        with self._lock:
+            move.set_servo_calibration(offsets, mins, maxes)
+            return move.head_offset_report()
+
     # ==================== Speed & Arc Control ====================
     
     def set_movement_speed(self, speed):

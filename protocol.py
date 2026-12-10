@@ -54,15 +54,73 @@ CMD_LOOK_RIGHT = 'lookRight'
 CMD_LOOK_HOME = 'lookHome'  # Center camera position, including the saved mount offset
 
 # Servo mount correction for channels 0-13. The offset file stays on the Pi.
-# Query reply: "HEAD_OFFSET:<14 offsets>,<14 current pulses>\n"
-# Save: "setHeadOffset:<14 offsets>" (does not move). Two numbers still mean pan,tilt.
+# Query reply: "HEAD_OFFSET:<14 offsets>,<14 current pulses>,<14 mins>,<14 maxes>\n"
+# A reply without the last 28 numbers is the older offsets-and-pulses line.
+# Save: "setHeadOffset:<14 offsets>,<14 mins>,<14 maxes>" writes both and moves a
+# servo only when it stands outside its new stop. 14 numbers still save offsets
+# only. Two numbers still mean pan,tilt.
 # Apply one typed offset and move that servo to its corrected neutral, no reply:
 # "applyOffset:<channel>,<offset>"
+# One stop, memory only, then the full HEAD_OFFSET line:
+# "setServoStop:<channel>,<min>,<max>"
 # Live test: "setHeadPos:<channel>,<position>" (no reply, so a slider is not pulled back)
 CMD_HEAD_OFFSET_QUERY = 'headOffset?'
 CMD_SET_HEAD_OFFSET = 'setHeadOffset:'
 CMD_APPLY_SERVO_OFFSET = 'applyOffset:'
 CMD_SET_HEAD_POS = 'setHeadPos:'
+CMD_SET_SERVO_STOP = 'setServoStop:'
+
+# Driver envelope from RPIservo minPos/maxPos. Editable stops stay inside it.
+SERVO_CHANNEL_COUNT = 14
+SERVO_PULSE_MIN = 100
+SERVO_PULSE_MAX = 520
+
+
+def servo_null(channel):
+    """Mechanical center before the mount offset. Tilt is 200, the others are 300."""
+    if int(channel) == 13:
+        return 200
+    return 300
+
+
+def default_servo_stops():
+    """Pulse min and max for channels 0-13 before anyone edits them."""
+    stops = []
+    for channel in range(SERVO_CHANNEL_COUNT):
+        if channel == 12:
+            stops.append((SERVO_PULSE_MIN, 500))
+        elif channel == 13:
+            stops.append((165, 270))
+        else:
+            stops.append((SERVO_PULSE_MIN, SERVO_PULSE_MAX))
+    return stops
+
+
+def normalize_servo_stop(center, low, high):
+    """Clamp a stop into 100..520 and keep the neutral pulse inside it.
+
+    center is the physical neutral, null plus the mount offset. Ends outside
+    the driver envelope are pulled in. A reversed pair is swapped. The two
+    ends stay at least one pulse apart. When center itself lies in the
+    envelope, the stop widens until that pulse is allowed.
+    """
+    center = int(center)
+    low = max(SERVO_PULSE_MIN, min(SERVO_PULSE_MAX, int(low)))
+    high = max(SERVO_PULSE_MIN, min(SERVO_PULSE_MAX, int(high)))
+    if low > high:
+        low, high = high, low
+    if high <= low:
+        if low >= SERVO_PULSE_MAX:
+            low = SERVO_PULSE_MAX - 1
+            high = SERVO_PULSE_MAX
+        else:
+            high = low + 1
+    if SERVO_PULSE_MIN <= center <= SERVO_PULSE_MAX:
+        if center < low:
+            low = center
+        if center > high:
+            high = center
+    return low, high
 
 # Camera stop commands
 CMD_LR_STOP = 'LRstop'  # Stop left/right pan
@@ -120,7 +178,7 @@ STATUS_CAMERA_PAUSED = 'cameraPaused'  # Camera is paused
 STATUS_CAMERA_RESUMED = 'cameraResumed'  # Camera is resumed
 STATUS_VIDEO_READY = 'VIDEO_READY'  # Video stream is ready
 STATUS_INFO_PREFIX = 'INFO:'  # Prefix for system info messages
-STATUS_HEAD_OFFSET = 'HEAD_OFFSET:'  # Saved pan/tilt offset and the current head position
+STATUS_HEAD_OFFSET = 'HEAD_OFFSET:'  # Offsets, pulses, and the saved servo stops
 
 
 # ==================== Command Mapping ====================
