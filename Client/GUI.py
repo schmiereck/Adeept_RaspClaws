@@ -99,7 +99,7 @@ SERVO_CALIB = (
 	(10, 'Rechts vorne vor/zurück', 300, 100, 520),
 	(11, 'Rechts vorne heben', 300, 100, 520),
 	(12, 'Kamera links/rechts', 300, 100, 500),
-	(13, 'Kamera hoch/runter', 200, 180, 500),
+	(13, 'Kamera hoch/runter', 200, 165, 270),
 )
 head_calib = None
 

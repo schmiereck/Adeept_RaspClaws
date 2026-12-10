@@ -138,11 +138,12 @@ else:
 Left_Right_input = CAMERA_LEFT_RIGHT_DEFAULT
 Up_Down_input = CAMERA_UP_DOWN_DEFAULT
 
-# Camera movement limits
+# Camera movement limits. Tilt: smaller pulse looks further down.
+# Down stops at 165 and up at 270, on the rebuilt mount. Home stays 200.
 Left_Right_Max = 500
 Left_Right_Min = 100
-Up_Down_Max = 500
-Up_Down_Min = 180
+Up_Down_Max = 270
+Up_Down_Min = 165
 look_wiggle = 15
 move_stu = 1
 
