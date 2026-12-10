@@ -679,6 +679,18 @@ def run():
         info_threading.daemon = True                               #'True' means it is a front thread,it would close when the mainloop() closes
         info_threading.start()                                     #Thread starts
 
+        # A vanished client otherwise blocks recv forever, and a new GUI
+        # connects but never gets an answer. TimeoutError is an OSError,
+        # so it has to be handled before the disconnect branch.
+        tcpCliSock.settimeout(2.0)
+        try:
+                tcpCliSock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                tcpCliSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
+                tcpCliSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 2)
+                tcpCliSock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        except (AttributeError, OSError) as error:
+                print(f"[GUIServer] Could not enable keepalive: {error}")
+
         Y_pitch = 300
         Y_pitch_MAX = 600
         Y_pitch_MIN = 100
@@ -686,12 +698,13 @@ def run():
         while True:
                 try:
                         data = ''
-                        data = str(tcpCliSock.recv(BUFSIZ).decode())
-                        if not data:
+                        raw = tcpCliSock.recv(BUFSIZ)
+                        if not raw:
                                 # Empty string means socket was closed by client
                                 print("Client disconnected (empty recv)")
                                 sys.stdout.flush()
                                 break  # Exit loop to wait for new connection
+                        data = raw.decode()
 
                         # Process the command using the dispatcher
                         process_client_command(data)
@@ -699,6 +712,8 @@ def run():
                         print(data)
                         time.sleep(0.01)  # 10ms sleep to reduce CPU load (100 updates/sec is sufficient)
 
+                except socket.timeout:
+                        continue
                 except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, OSError) as e:
                         print(f"\n\033[38;5;3mWarning:\033[0m Client connection lost: {e}")
                         print("Waiting for new client connection...")
@@ -829,6 +844,14 @@ def cleanup_after_disconnect(tcpCliSock, tcpSerSock, ws2812):
         print("\n" + "="*50)
         print("Client disconnected. Cleaning up...")
         print("="*50)
+
+        # The gait thread keeps walking after the socket closes. Stop it here,
+        # including when the client is killed and cannot send DS itself.
+        try:
+                cmd_handler.handle_movement_command('no')
+                print("[GUIServer] Gait stopped because the client disconnected")
+        except Exception as e:
+                print(f"! Could not stop gait after disconnect: {e}")
 
         # Close sockets
         try:
