@@ -254,19 +254,22 @@ class ActionServerManager:
         self.move.set_action_in_progress(True)
         
         try:
-            # Get current position
-            current_pan_pwm = self.move.Left_Right_input
-            current_tilt_pwm = self.move.Up_Down_input
+            # Angles stay in the caller's degree range. The pulse uses the saved
+            # camera home and the saved stops, the same calibration as the GUI.
+            cam = self.calibration.data['camera_calibration']
+            start_pan = self.move.Left_Right_input
+            start_tilt = self.move.Up_Down_input
+            current_pan_deg = self.move.camera_angle_from_pulse(
+                12, start_pan, cam['pan_deg_min'], cam['pan_deg_max'])
+            current_tilt_deg = self.move.camera_angle_from_pulse(
+                13, start_tilt, cam['tilt_deg_min'], cam['tilt_deg_max'])
 
-            current_pan_deg = self.calibration.pwm_to_pan_degrees(current_pan_pwm)
-            current_tilt_deg = self.calibration.pwm_to_tilt_degrees(current_tilt_pwm)
-
-            # Get target position
             target_pan_deg = goal.pan_degrees
             target_tilt_deg = goal.tilt_degrees
-
-            target_pan_pwm = self.calibration.pan_degrees_to_pwm(target_pan_deg)
-            target_tilt_pwm = self.calibration.tilt_degrees_to_pwm(target_tilt_deg)
+            target_pan_pwm = self.move.camera_pulse_for_angle(
+                12, target_pan_deg, cam['pan_deg_min'], cam['pan_deg_max'])
+            target_tilt_pwm = self.move.camera_pulse_for_angle(
+                13, target_tilt_deg, cam['tilt_deg_min'], cam['tilt_deg_max'])
 
             self.logger.info(f"Moving from ({current_pan_deg:.1f}°, {current_tilt_deg:.1f}°) "
                              f"to ({target_pan_deg:.1f}°, {target_tilt_deg:.1f}°)")
@@ -286,22 +289,17 @@ class ActionServerManager:
                         goal_handle.canceled()
                         return result
 
-                    # Interpolate position
+                    # Interpolate between the pulses the calibration allows.
                     t = step / num_steps
-                    current_pan_pwm = int(current_pan_pwm + (target_pan_pwm - current_pan_pwm) * t)
-                    current_tilt_pwm = int(current_tilt_pwm + (target_tilt_pwm - current_tilt_pwm) * t)
+                    pan_pwm = int(start_pan + (target_pan_pwm - start_pan) * t)
+                    tilt_pwm = int(start_tilt + (target_tilt_pwm - start_tilt) * t)
+                    self.move.set_head_servo(12, pan_pwm)
+                    self.move.set_head_servo(13, tilt_pwm)
 
-                    # Set servo positions (convert 12-bit PWM to 16-bit duty cycle)
-                    self.move.pwm.channels[12].duty_cycle = (current_pan_pwm * 65535) // 4095  # Pan servo
-                    self.move.pwm.channels[13].duty_cycle = (current_tilt_pwm * 65535) // 4095  # Tilt servo
-
-                    # Update internal state
-                    self.move.Left_Right_input = current_pan_pwm
-                    self.move.Up_Down_input = current_tilt_pwm
-
-                    # Send feedback
-                    feedback.current_pan = self.calibration.pwm_to_pan_degrees(current_pan_pwm)
-                    feedback.current_tilt = self.calibration.pwm_to_tilt_degrees(current_tilt_pwm)
+                    feedback.current_pan = self.move.camera_angle_from_pulse(
+                        12, pan_pwm, cam['pan_deg_min'], cam['pan_deg_max'])
+                    feedback.current_tilt = self.move.camera_angle_from_pulse(
+                        13, tilt_pwm, cam['tilt_deg_min'], cam['tilt_deg_max'])
                     feedback.progress = t
                     goal_handle.publish_feedback(feedback)
 
@@ -310,23 +308,21 @@ class ActionServerManager:
                         time.sleep(step_delay)
 
             else:
-                # Direct jump to target (convert 12-bit PWM to 16-bit duty cycle)
-                self.move.pwm.channels[12].duty_cycle = (target_pan_pwm * 65535) // 4095  # Pan servo
-                self.move.pwm.channels[13].duty_cycle = (target_tilt_pwm * 65535) // 4095  # Tilt servo
+                self.move.set_head_servo(12, target_pan_pwm)
+                self.move.set_head_servo(13, target_tilt_pwm)
 
-                # Update internal state
-                self.move.Left_Right_input = target_pan_pwm
-                self.move.Up_Down_input = target_tilt_pwm
-
-                # Send feedback
-                feedback.current_pan = target_pan_deg
-                feedback.current_tilt = target_tilt_deg
+                feedback.current_pan = self.move.camera_angle_from_pulse(
+                    12, target_pan_pwm, cam['pan_deg_min'], cam['pan_deg_max'])
+                feedback.current_tilt = self.move.camera_angle_from_pulse(
+                    13, target_tilt_pwm, cam['tilt_deg_min'], cam['tilt_deg_max'])
                 feedback.progress = 1.0
                 goal_handle.publish_feedback(feedback)
 
-            # Verify final position
-            final_pan_deg = self.calibration.pwm_to_pan_degrees(self.move.Left_Right_input)
-            final_tilt_deg = self.calibration.pwm_to_tilt_degrees(self.move.Up_Down_input)
+            # Verify final position against the same home and stops.
+            final_pan_deg = self.move.camera_angle_from_pulse(
+                12, self.move.Left_Right_input, cam['pan_deg_min'], cam['pan_deg_max'])
+            final_tilt_deg = self.move.camera_angle_from_pulse(
+                13, self.move.Up_Down_input, cam['tilt_deg_min'], cam['tilt_deg_max'])
 
             # Success
             result.final_pan = final_pan_deg

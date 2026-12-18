@@ -149,6 +149,62 @@ def apply_straight_trim(speed_left, speed_right, trim):
         return speed_left - trim, speed_right + trim
     return speed_left + trim, speed_right - trim
 
+
+def camera_angle_to_pulse(degrees, deg_min, deg_max, home, low, high):
+    """Map an angle onto a servo stop. 0° is the calibrated home.
+
+    Positive degrees run from home toward high, negative degrees toward low.
+    The angle stays inside deg_min..deg_max and the pulse stays inside the stop.
+    """
+    degrees = float(degrees)
+    deg_min = float(deg_min)
+    deg_max = float(deg_max)
+    home = int(home)
+    low = int(low)
+    high = int(high)
+    if low > high:
+        low, high = high, low
+    if deg_min > deg_max:
+        deg_min, deg_max = deg_max, deg_min
+    if degrees < deg_min:
+        degrees = deg_min
+    elif degrees > deg_max:
+        degrees = deg_max
+    if degrees >= 0.0:
+        span = deg_max if deg_max != 0.0 else 1.0
+        pulse = home + (degrees / span) * (high - home)
+    else:
+        span = deg_min if deg_min != 0.0 else -1.0
+        pulse = home - (degrees / span) * (home - low)
+    return max(low, min(high, int(round(pulse))))
+
+
+def camera_pulse_to_angle(pulse, deg_min, deg_max, home, low, high):
+    """Inverse of camera_angle_to_pulse. A pulse outside the stop is pulled in first."""
+    pulse = int(pulse)
+    home = int(home)
+    low = int(low)
+    high = int(high)
+    deg_min = float(deg_min)
+    deg_max = float(deg_max)
+    if low > high:
+        low, high = high, low
+    if deg_min > deg_max:
+        deg_min, deg_max = deg_max, deg_min
+    if pulse < low:
+        pulse = low
+    elif pulse > high:
+        pulse = high
+    if pulse >= home:
+        span = high - home
+        if span <= 0 or deg_max == 0.0:
+            return 0.0
+        return deg_max * (pulse - home) / span
+    span = home - low
+    if span <= 0 or deg_min == 0.0:
+        return 0.0
+    return deg_min * (home - pulse) / span
+
 # Camera stop commands
 CMD_LR_STOP = 'LRstop'  # Stop left/right pan
 CMD_UD_STOP = 'UDstop'  # Stop up/down tilt

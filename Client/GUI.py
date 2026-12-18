@@ -72,6 +72,8 @@ straight_slider_widget = None
 straight_value_label_widget = None
 straight_apply = False
 straight_drag = False
+straight_dirty = False
+straight_after = None
 current_speed = 35  # Default movement speed
 
 Switch_3 = 0
@@ -453,7 +455,7 @@ def _set_entry_text(entry, value):
 	entry.insert(0, str(int(value)))
 
 
-def _format_saved_offsets(offsets, stops=None):
+def _format_saved_offsets(offsets, stops=None, straight=None):
 	parts = []
 	for channel, label, _null, _low, _high in SERVO_CALIB:
 		value = offsets[channel] if channel < len(offsets) else None
@@ -464,17 +466,18 @@ def _format_saved_offsets(offsets, stops=None):
 		text = 'Gespeichert auf dem Pi: alle Offsets 0'
 	else:
 		text = 'Gespeichert auf dem Pi: ' + ', '.join(parts)
-	if not stops:
-		return text
-	changed = []
-	for channel, label, _null, default_low, default_high in SERVO_CALIB:
-		if channel >= len(stops) or stops[channel] is None:
-			continue
-		low, high = stops[channel]
-		if (int(low), int(high)) != (default_low, default_high):
-			changed.append(f'{label} {int(low)}–{int(high)}')
-	if changed:
-		text += ' | Anschlag: ' + ', '.join(changed)
+	if stops:
+		changed = []
+		for channel, label, _null, default_low, default_high in SERVO_CALIB:
+			if channel >= len(stops) or stops[channel] is None:
+				continue
+			low, high = stops[channel]
+			if (int(low), int(high)) != (default_low, default_high):
+				changed.append(f'{label} {int(low)}–{int(high)}')
+		if changed:
+			text += ' | Anschlag: ' + ', '.join(changed)
+	if straight is not None:
+		text += ' | Geradeaus ' + _straight_caption(straight)
 	return text
 
 
@@ -519,16 +522,41 @@ def _show_straight_trim(value):
 def _straight_hold(held):
 	global straight_drag
 	straight_drag = held
-	if not held and straight_slider_widget is not None:
-		_straight_slider_moved(straight_slider_widget.get())
+	if not held:
+		_straight_commit()
 
 
 def _straight_slider_moved(value):
-	if straight_apply or ip_stu != 0 or not tcpClicSock:
+	"""Update the caption. The file is written once the slider has settled."""
+	global straight_dirty, straight_after
+	if straight_apply:
 		return
+	straight_dirty = True
 	if straight_value_label_widget is not None:
 		straight_value_label_widget.config(text=_straight_caption(value))
-	send_command(f'{CMD_SET_STRAIGHT_TRIM}{int(float(value))}')
+	if straight_after is not None:
+		try:
+			root.after_cancel(straight_after)
+		except tk.TclError:
+			pass
+	straight_after = root.after(120, _straight_commit)
+
+
+def _straight_commit():
+	"""Store the slider value once. A programmatic update does not get here."""
+	global straight_dirty, straight_after
+	if straight_after is not None:
+		try:
+			root.after_cancel(straight_after)
+		except tk.TclError:
+			pass
+		straight_after = None
+	if straight_apply or not straight_dirty:
+		return
+	if ip_stu != 0 or not tcpClicSock or straight_slider_widget is None:
+		return
+	straight_dirty = False
+	send_command(f'{CMD_SET_STRAIGHT_TRIM}{int(float(straight_slider_widget.get()))}')
 
 
 def apply_head_offset_report(offsets, positions, stops=None, straight=None):
@@ -583,7 +611,7 @@ def apply_head_offset_report(offsets, positions, stops=None, straight=None):
 			for channel, offset in enumerate(offsets):
 				if offset is not None and channel not in dialog['edited'] and channel in dialog['entries']:
 					_set_entry_text(dialog['entries'][channel], offset)
-		dialog['saved'].config(text=_format_saved_offsets(offsets, stops))
+		dialog['saved'].config(text=_format_saved_offsets(offsets, stops, straight))
 		dialog['apply'] = False
 	try:
 		root.after(0, update)
@@ -671,6 +699,7 @@ def _calib_apply_straight():
 		_calib_note('Geradeaus gesetzt. Negative Zahl nimmt Rechtsdrall weg.')
 	else:
 		_calib_note('Geradeaus auf 0 gesetzt.')
+	_show_straight_trim(value)
 	send_command(f'{CMD_SET_STRAIGHT_TRIM}{value}')
 
 
@@ -888,7 +917,13 @@ def open_head_calibration(event=None):
 	tk.Label(straight_row, text='Geradeaus', fg='#E1F5FE', bg='#000000').pack(side='left')
 	straight_entry = tk.Entry(straight_row, width=6, fg='#E1F5FE', bg='#212121', insertbackground='#E1F5FE')
 	straight_entry.pack(side='left', padx=(8, 0))
-	_set_entry_text(straight_entry, 0)
+	shown_straight = 0
+	if straight_slider_widget is not None:
+		try:
+			shown_straight = int(float(straight_slider_widget.get()))
+		except (TypeError, ValueError, tk.TclError):
+			shown_straight = 0
+	_set_entry_text(straight_entry, shown_straight)
 	straight_entry.bind('<KeyRelease>', lambda _event: head_calib and head_calib.update(straight_edited=True))
 	head_calib['straight'] = straight_entry
 	tk.Button(
@@ -1770,7 +1805,7 @@ def create_movement_buttons(root, color_text, color_btn):
 	global Btn_Switch_1, Btn_Switch_2, Btn_Switch_3
 	global speed_slider_widget, speed_value_label_widget
 	global arc_factor_slider_widget, arc_factor_value_label_widget
-	global straight_slider_widget, straight_value_label_widget
+	global straight_slider_widget, straight_value_label_widget, straight_apply
 
 	# Speed control slider
 	speed_label = tk.Label(root, text='Speed:', fg=color_text, bg='#212121', width=6)
@@ -1815,10 +1850,13 @@ def create_movement_buttons(root, color_text, color_btn):
 	                           length=210, showvalue=False, fg=color_text, bg='#37474F',
 	                           troughcolor='#263238', highlightthickness=0,
 	                           command=_straight_slider_moved)
+	straight_apply = True
 	straight_slider.set(0)
+	straight_apply = False
 	straight_slider.place(x=330, y=428)
 	straight_slider.bind('<ButtonPress-1>', lambda _event: _straight_hold(True))
 	straight_slider.bind('<ButtonRelease-1>', lambda _event: _straight_hold(False))
+	straight_slider.bind('<KeyRelease>', lambda _event: _straight_commit())
 	straight_slider_widget = straight_slider
 	straight_value_label_widget = straight_value
 

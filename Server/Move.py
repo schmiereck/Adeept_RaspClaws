@@ -160,6 +160,9 @@ servo_offset = [0] * SERVO_CALIB_COUNT
 servo_stop = list(default_servo_stops())
 # Positive: left step longer in the travel direction, nose yaws right on the way forward.
 straight_trim = 0
+# mtime of the calibration file last read or written by this process.
+# Another program keeps its own copy and re-reads when the file changes.
+_calibration_mtime = None
 pan_offset = DEFAULT_PAN_OFFSET
 tilt_offset = DEFAULT_TILT_OFFSET
 
@@ -247,6 +250,7 @@ def save_head_offsets():
         json.dump(payload, handle)
         handle.write('\n')
     os.replace(temporary, HEAD_OFFSET_PATH)
+    _note_calibration_mtime()
 
 
 def _apply_default_offsets():
@@ -258,16 +262,62 @@ def _apply_default_offsets():
 
 
 def _read_stored_stops(payload):
-    """Use saved stops when both lists are there. A file without them keeps the defaults."""
+    """Use saved stops when both lists are there. A file without them keeps the current stops.
+
+    The lists are checked completely before any stop changes, so a broken entry
+    cannot leave a half-updated calibration.
+    """
     mins = payload.get('min') if isinstance(payload, dict) else None
     maxes = payload.get('max') if isinstance(payload, dict) else None
     if not (isinstance(mins, list) and isinstance(maxes, list)):
         return False
     if len(mins) < SERVO_CALIB_COUNT or len(maxes) < SERVO_CALIB_COUNT:
         return False
+    parsed = []
     for channel in range(SERVO_CALIB_COUNT):
-        _install_stop(channel, mins[channel], maxes[channel])
+        parsed.append((int(mins[channel]), int(maxes[channel])))
+    for channel, (low, high) in enumerate(parsed):
+        _install_stop(channel, low, high)
     return True
+
+
+def _note_calibration_mtime():
+    """Remember the file we just read or wrote so a later check can skip it."""
+    global _calibration_mtime
+    try:
+        _calibration_mtime = os.path.getmtime(HEAD_OFFSET_PATH)
+    except OSError:
+        _calibration_mtime = None
+
+
+def _apply_calibration_payload(payload):
+    """Copy offsets, stops and the straight trim out of a calibration dict.
+
+    A missing straight key keeps the trim already in memory. A bad straight
+    value falls back to 0. A missing or broken stop list leaves the stops alone.
+    """
+    global servo_offset, straight_trim
+    stored = payload.get('offsets')
+    if isinstance(stored, list) and len(stored) >= SERVO_CALIB_COUNT:
+        for channel in range(SERVO_CALIB_COUNT):
+            servo_offset[channel] = int(stored[channel])
+    else:
+        servo_offset[12] = int(payload.get('pan', servo_offset[12]))
+        servo_offset[13] = int(payload.get('tilt', servo_offset[13]))
+    try:
+        _read_stored_stops(payload)
+    except (ValueError, TypeError, AttributeError) as error:
+        print(f"[head] stop lists ignored, offsets kept: {error}")
+    for channel in range(SERVO_CALIB_COUNT):
+        servo_offset[channel] = _clamp_offset(channel, servo_offset[channel])
+    try:
+        if payload.get('straight') is not None:
+            straight_trim = int(payload['straight'])
+            straight_trim = max(-STRAIGHT_TRIM_LIMIT, min(STRAIGHT_TRIM_LIMIT, straight_trim))
+    except (TypeError, ValueError):
+        straight_trim = 0
+    _sync_head_names()
+    _sync_stop_names()
 
 
 def load_head_offsets():
@@ -286,16 +336,11 @@ def load_head_offsets():
             payload = json.load(handle)
         if not isinstance(payload, dict):
             raise ValueError('offset file is not an object')
-        stored = payload.get('offsets')
-        if isinstance(stored, list) and len(stored) >= SERVO_CALIB_COUNT:
-            for channel in range(SERVO_CALIB_COUNT):
-                servo_offset[channel] = int(stored[channel])
-        else:
-            servo_offset[12] = int(payload.get('pan', servo_offset[12]))
-            servo_offset[13] = int(payload.get('tilt', servo_offset[13]))
+        _apply_calibration_payload(payload)
     except (OSError, ValueError, TypeError, json.JSONDecodeError, AttributeError):
         _apply_default_offsets()
         servo_stop = list(default_servo_stops())
+        straight_trim = 0
         try:
             save_head_offsets()
         except OSError as error:
@@ -304,22 +349,51 @@ def load_head_offsets():
         _sync_stop_names()
         print(f"[head] offsets={list(servo_offset)} stops={list(servo_stop)} file={HEAD_OFFSET_PATH}")
         return
-    try:
-        _read_stored_stops(payload)
-    except (ValueError, TypeError, AttributeError) as error:
-        servo_stop = list(default_servo_stops())
-        print(f"[head] stop lists ignored, offsets kept: {error}")
-    for channel in range(SERVO_CALIB_COUNT):
-        servo_offset[channel] = _clamp_offset(channel, servo_offset[channel])
-    try:
-        if payload.get('straight') is not None:
-            straight_trim = int(payload['straight'])
-            straight_trim = max(-STRAIGHT_TRIM_LIMIT, min(STRAIGHT_TRIM_LIMIT, straight_trim))
-    except (TypeError, ValueError):
-        straight_trim = 0
-    _sync_head_names()
-    _sync_stop_names()
+    _note_calibration_mtime()
     print(f"[head] offsets={list(servo_offset)} straight={straight_trim} stops={list(servo_stop)} file={HEAD_OFFSET_PATH}")
+
+
+def reload_head_offsets():
+    """Read the calibration again when another program has saved it.
+
+    This never writes the file. A missing or broken file leaves the calibration
+    that this process already has. Unsaved edits stay until this process itself
+    writes the file, because that write updates the remembered mtime.
+    """
+    global servo_offset, servo_stop, straight_trim, _calibration_mtime
+    try:
+        mtime = os.path.getmtime(HEAD_OFFSET_PATH)
+    except OSError:
+        return False
+    if _calibration_mtime is not None and mtime == _calibration_mtime:
+        return False
+    try:
+        with open(HEAD_OFFSET_PATH, 'r', encoding='utf-8') as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            raise ValueError('offset file is not an object')
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, AttributeError) as error:
+        # Remember this mtime so a gait step does not report the same broken file again.
+        _calibration_mtime = mtime
+        print(f"[head] calibration reload skipped: {error}")
+        return False
+    previous_offsets = list(servo_offset)
+    previous_stops = list(servo_stop)
+    previous_straight = straight_trim
+    try:
+        _apply_calibration_payload(payload)
+    except (ValueError, TypeError, AttributeError) as error:
+        servo_offset = previous_offsets
+        servo_stop = previous_stops
+        straight_trim = previous_straight
+        _sync_head_names()
+        _sync_stop_names()
+        _calibration_mtime = mtime
+        print(f"[head] calibration reload skipped: {error}")
+        return False
+    _calibration_mtime = mtime
+    print(f"[head] reloaded offsets={list(servo_offset)} straight={straight_trim} stops={list(servo_stop)}")
+    return True
 
 
 def set_straight_trim(value):
@@ -447,6 +521,7 @@ def apply_servo_offset(channel, offset):
 def set_head_servo(channel, position):
     """Move one servo to an absolute test pulse. The stored offset stays."""
     global Left_Right_input, Up_Down_input
+    reload_head_offsets()
     if pwm is None:
         initialize_pwm()
     channel = int(channel)
@@ -465,6 +540,30 @@ def set_head_servo(channel, position):
         servo_current_pos[channel] = position
     pwm.channels[channel].duty_cycle = _pulse_to_duty_cycle(position)
     return position
+
+
+def _camera_home_and_stop(channel):
+    """Calibrated home and stop for a camera channel, after a fresh file read."""
+    reload_head_offsets()
+    channel = int(channel)
+    low, high, _null = _servo_bounds(channel)
+    if channel == 12:
+        return pan_home(), low, high
+    if channel == 13:
+        return tilt_home(), low, high
+    raise ValueError(f'camera channel must be 12 or 13, got {channel}')
+
+
+def camera_pulse_for_angle(channel, degrees, deg_min, deg_max):
+    """Pulse for an angle. 0° is the saved camera home and the ends are the saved stops."""
+    home, low, high = _camera_home_and_stop(channel)
+    return camera_angle_to_pulse(degrees, deg_min, deg_max, home, low, high)
+
+
+def camera_angle_from_pulse(channel, pulse, deg_min, deg_max):
+    """Angle of a pulse under the same home and stops as camera_pulse_for_angle."""
+    home, low, high = _camera_home_and_stop(channel)
+    return camera_pulse_to_angle(pulse, deg_min, deg_max, home, low, high)
 
 
 def _physical_position(channel):
@@ -947,6 +1046,7 @@ def right_III(pos, wiggle, height_adjust=0):
 # This removed code duplication and improved maintainability significantly.
 
 def stand():
+    reload_head_offsets()
     set_servo_immediate(0,300)
     set_servo_immediate(1,300)
     set_servo_immediate(2,300)
@@ -1176,6 +1276,7 @@ def steady():
 
 def look_up(wiggle=look_wiggle):
     global Up_Down_input
+    reload_head_offsets()
     old_position = Up_Down_input
     old_left_right = Left_Right_input
     print(f"⬆️  [look_up] U/D={old_position}, L/R={old_left_right}, step={wiggle}")
@@ -1204,6 +1305,7 @@ def look_up(wiggle=look_wiggle):
 
 def look_down(wiggle=look_wiggle):
     global Up_Down_input
+    reload_head_offsets()
     old_position = Up_Down_input
     old_left_right = Left_Right_input
     print(f"⬇️  [look_down] U/D={old_position}, L/R={old_left_right}, step={wiggle}")
@@ -1233,6 +1335,7 @@ def look_down(wiggle=look_wiggle):
 
 def look_left(wiggle=look_wiggle):
     global Left_Right_input
+    reload_head_offsets()
     old_position = Left_Right_input
     old_up_down = Up_Down_input
     print(f"👈 [look_left] L/R={old_position}, U/D={old_up_down}, step={wiggle}")
@@ -1262,6 +1365,7 @@ def look_left(wiggle=look_wiggle):
 
 def look_right(wiggle=look_wiggle):
     global Left_Right_input
+    reload_head_offsets()
     old_position = Left_Right_input
     old_up_down = Up_Down_input
     print(f"👉 [look_right] L/R={old_position}, U/D={old_up_down}, step={wiggle}")
@@ -1292,6 +1396,7 @@ def look_right(wiggle=look_wiggle):
 def look_home():
     """Reset camera to home position (center)"""
     global Left_Right_input, Up_Down_input
+    reload_head_offsets()
     old_left_right = Left_Right_input
     old_up_down = Up_Down_input
     print(f"🏠 [look_home] Resetting camera to home position:")
@@ -1314,6 +1419,10 @@ def restore_head():
     Left_Right_input and Up_Down_input. Wakeup must restore those values.
     look_home() stays reserved for an explicit home command.
     """
+    global Left_Right_input, Up_Down_input
+    reload_head_offsets()
+    Left_Right_input = ctrl_range(Left_Right_input, Left_Right_Max, Left_Right_Min)
+    Up_Down_input = ctrl_range(Up_Down_input, Up_Down_Max, Up_Down_Min)
     pwm.channels[12].duty_cycle = _pulse_to_duty_cycle(Left_Right_input)
     pwm.channels[13].duty_cycle = _pulse_to_duty_cycle(Up_Down_input)
     print(f"[restore_head] Keeping L/R={Left_Right_input}, U/D={Up_Down_input}")
@@ -1445,6 +1554,9 @@ def move_thread():
     continuous movement.
     """
     global gait_phase, direction_command, turn_command, movement_speed_max, movement_speed, steadyMode, abort_current_movement, _last_command, _last_speed_sign, _steps_since_change, _direction_changed, _stop_counter, _strafe_segment, _strafe_cycle_count, _unwind_steps, _lower_requested, _hold_pose
+
+    # Offsets, stops and the straight trim are shared with every other controller.
+    reload_head_offsets()
 
     if not move_stu:
         _lower_requested = False
@@ -2051,6 +2163,8 @@ def commandInput(command_input):
         Movement: forward, backward, stand, left, right, no
         Modes: slow, fast, smoothCam, smoothCamOff, steadyCamera, steadyCameraOff
     """
+    # Every caller, including ROS and the web server, uses the stored calibration.
+    reload_head_offsets()
     # Mode commands can always be executed
     if handle_mode_command(command_input):
         return
