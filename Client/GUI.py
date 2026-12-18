@@ -545,6 +545,8 @@ def apply_head_offset_report(offsets, positions, stops=None, straight=None):
 		except tk.TclError:
 			return
 		dialog['apply'] = True
+		if straight is not None and 'straight' in dialog and not dialog.get('straight_edited'):
+			_set_entry_text(dialog['straight'], straight)
 		accept = dialog.get('accept_gen', 0)
 		replace = dialog.get('replace_entries')
 		if stops and 'scales' in dialog:
@@ -646,6 +648,30 @@ def _calib_apply_offset(channel):
 	dialog['vars'][channel].set(null + clamped)
 	dialog['apply'] = False
 	send_command(f'{CMD_APPLY_SERVO_OFFSET}{channel},{typed}')
+
+
+def _calib_apply_straight():
+	"""Store the typed straight-walk trim. The robot does not start walking."""
+	dialog = head_calib
+	if dialog is None:
+		return
+	try:
+		typed = int(dialog['straight'].get().strip())
+	except ValueError:
+		_calib_note('Geradeaus muss eine ganze Zahl sein.')
+		return
+	value = max(-STRAIGHT_TRIM_LIMIT, min(STRAIGHT_TRIM_LIMIT, typed))
+	_set_entry_text(dialog['straight'], value)
+	dialog['straight_edited'] = False
+	if value != typed:
+		_calib_note(f'Geradeaus auf {value} begrenzt.')
+	elif value > 0:
+		_calib_note('Geradeaus gesetzt. Positive Zahl nimmt Linksdrall weg.')
+	elif value < 0:
+		_calib_note('Geradeaus gesetzt. Negative Zahl nimmt Rechtsdrall weg.')
+	else:
+		_calib_note('Geradeaus auf 0 gesetzt.')
+	send_command(f'{CMD_SET_STRAIGHT_TRIM}{value}')
 
 
 def _calib_apply_stop(channel):
@@ -778,6 +804,7 @@ def open_head_calibration(event=None):
 		'move_gen': 0,
 		'seen_gen': {},
 		'accept_gen': 0,
+		'straight_edited': False,
 	}
 
 	intro = tk.Label(
@@ -788,7 +815,9 @@ def open_head_calibration(event=None):
 		     'Der eingetragene Wert bleibt stehen.\n'
 		     'Anschlag begrenzt den Puls. Setzen gilt sofort. '
 		     'Speichern schreibt Offsets und Anschläge auf den Pi. '
-		     'Ein Servo bewegt sich nur, wenn er außerhalb des neuen Anschlags steht.')
+		     'Ein Servo bewegt sich nur, wenn er außerhalb des neuen Anschlags steht.\n'
+		     'Geradeaus ist der Lauf-Ausgleich. Plus nimmt einen Linksdrall weg. '
+		     'Setzen speichert die Zahl und lässt den Roboter stehen.')
 	intro.pack(fill='x', padx=12, pady=(12, 0))
 
 	outer = tk.Frame(win, bg='#000000')
@@ -853,6 +882,21 @@ def open_head_calibration(event=None):
 		tk.Button(
 			stop_line, text='Setzen', font=BTN_FONT, fg='#E1F5FE', bg='#0277BD', relief='ridge',
 			command=lambda channel=channel: _calib_apply_stop(channel)).pack(side='left', padx=(8, 0))
+
+	straight_row = tk.Frame(win, bg='#000000')
+	straight_row.pack(fill='x', padx=12, pady=(8, 0))
+	tk.Label(straight_row, text='Geradeaus', fg='#E1F5FE', bg='#000000').pack(side='left')
+	straight_entry = tk.Entry(straight_row, width=6, fg='#E1F5FE', bg='#212121', insertbackground='#E1F5FE')
+	straight_entry.pack(side='left', padx=(8, 0))
+	_set_entry_text(straight_entry, 0)
+	straight_entry.bind('<KeyRelease>', lambda _event: head_calib and head_calib.update(straight_edited=True))
+	head_calib['straight'] = straight_entry
+	tk.Button(
+		straight_row, text='Setzen', font=BTN_FONT, fg='#E1F5FE', bg='#0277BD', relief='ridge',
+		command=_calib_apply_straight).pack(side='left', padx=(8, 0))
+	tk.Label(
+		straight_row, text='+ rechts, − links',
+		fg='#E1F5FE', bg='#000000').pack(side='left', padx=(8, 0))
 
 	note = tk.Label(win, text='', fg='#E1F5FE', bg='#000000', anchor='w', justify='left', wraplength=600)
 	note.pack(fill='x', padx=12, pady=(8, 0))
@@ -1763,10 +1807,10 @@ def create_movement_buttons(root, color_text, color_btn):
 	arc_factor_value_label_widget = arc_factor_value_label
 
 	# Straight-walk bias. Positive lengthens the left step, so the nose goes right.
-	straight_label = tk.Label(root, text='Drall:', fg=color_text, bg='#212121', width=6, anchor='w')
+	straight_label = tk.Label(root, text='Geradeaus:', fg=color_text, bg='#212121', width=10, anchor='w')
 	straight_label.place(x=330, y=408)
-	straight_value = tk.Label(root, text='0', fg=color_text, bg='#212121', width=10, anchor='w')
-	straight_value.place(x=390, y=408)
+	straight_value = tk.Label(root, text='0', fg=color_text, bg='#212121', width=12, anchor='w')
+	straight_value.place(x=420, y=408)
 	straight_slider = tk.Scale(root, from_=-15, to=15, resolution=1, orient=tk.HORIZONTAL,
 	                           length=210, showvalue=False, fg=color_text, bg='#37474F',
 	                           troughcolor='#263238', highlightthickness=0,
