@@ -68,6 +68,10 @@ speed_slider_widget = None
 speed_value_label_widget = None
 arc_factor_slider_widget = None
 arc_factor_value_label_widget = None
+straight_slider_widget = None
+straight_value_label_widget = None
+straight_apply = False
+straight_drag = False
 current_speed = 35  # Default movement speed
 
 Switch_3 = 0
@@ -431,7 +435,8 @@ def _parse_head_offset(text):
 				break
 		if valid and len(numbers) >= 56:
 			stops = list(zip(numbers[28:42], numbers[42:56]))
-			found = (numbers[:14], numbers[14:28], stops)
+			straight = numbers[56] if len(numbers) >= 57 else None
+			found = (numbers[:14], numbers[14:28], stops, straight)
 		elif valid and len(numbers) >= 28:
 			found = (numbers[:14], numbers[14:28])
 		elif valid and len(numbers) >= 4:
@@ -490,9 +495,47 @@ def _calib_set_scale_range(channel, low, high):
 	scale.configure(from_=low, to=high)
 
 
-def apply_head_offset_report(offsets, positions, stops=None):
+def _straight_caption(value):
+	value = int(value)
+	if value > 0:
+		return f'+{value} rechts'
+	if value < 0:
+		return f'{value} links'
+	return '0'
+
+
+def _show_straight_trim(value):
+	"""Show the saved bias. A slider the user is holding stays put."""
+	global straight_apply
+	if straight_slider_widget is None or straight_drag:
+		return
+	straight_apply = True
+	straight_slider_widget.set(int(value))
+	if straight_value_label_widget is not None:
+		straight_value_label_widget.config(text=_straight_caption(value))
+	straight_apply = False
+
+
+def _straight_hold(held):
+	global straight_drag
+	straight_drag = held
+	if not held and straight_slider_widget is not None:
+		_straight_slider_moved(straight_slider_widget.get())
+
+
+def _straight_slider_moved(value):
+	if straight_apply or ip_stu != 0 or not tcpClicSock:
+		return
+	if straight_value_label_widget is not None:
+		straight_value_label_widget.config(text=_straight_caption(value))
+	send_command(f'{CMD_SET_STRAIGHT_TRIM}{int(float(value))}')
+
+
+def apply_head_offset_report(offsets, positions, stops=None, straight=None):
 	"""Update the calibration dialog from the connection thread."""
 	def update():
+		if straight is not None:
+			_show_straight_trim(straight)
 		dialog = head_calib
 		if dialog is None:
 			return
@@ -1512,6 +1555,15 @@ def start_connection_threads():
 	timeout_thread.start()
 
 
+def _query_calibration_later():
+	"""Read the saved straight-walk trim once the command socket is up."""
+	time.sleep(0.6)
+	try:
+		send_command(CMD_HEAD_OFFSET_QUERY)
+	except Exception as error:
+		print(f"[straight] query failed: {error}")
+
+
 def socket_connect():
 	"""Call this function to connect with the server"""
 	global ADDR, tcpClicSock, ip_stu, ipaddr, ip_adr, video_thread_started
@@ -1538,6 +1590,7 @@ def socket_connect():
 
 		# Start connection threads
 		start_connection_threads()
+		thread.Thread(target=_query_calibration_later, daemon=True).start()
 	else:
 		# Connection failed
 		if ip_stu == 1:
@@ -1673,6 +1726,7 @@ def create_movement_buttons(root, color_text, color_btn):
 	global Btn_Switch_1, Btn_Switch_2, Btn_Switch_3
 	global speed_slider_widget, speed_value_label_widget
 	global arc_factor_slider_widget, arc_factor_value_label_widget
+	global straight_slider_widget, straight_value_label_widget
 
 	# Speed control slider
 	speed_label = tk.Label(root, text='Speed:', fg=color_text, bg='#212121', width=6)
@@ -1707,6 +1761,22 @@ def create_movement_buttons(root, color_text, color_btn):
 
 	arc_factor_slider_widget = arc_factor_slider
 	arc_factor_value_label_widget = arc_factor_value_label
+
+	# Straight-walk bias. Positive lengthens the left step, so the nose goes right.
+	straight_label = tk.Label(root, text='Drall:', fg=color_text, bg='#212121', width=6, anchor='w')
+	straight_label.place(x=330, y=408)
+	straight_value = tk.Label(root, text='0', fg=color_text, bg='#212121', width=10, anchor='w')
+	straight_value.place(x=390, y=408)
+	straight_slider = tk.Scale(root, from_=-15, to=15, resolution=1, orient=tk.HORIZONTAL,
+	                           length=210, showvalue=False, fg=color_text, bg='#37474F',
+	                           troughcolor='#263238', highlightthickness=0,
+	                           command=_straight_slider_moved)
+	straight_slider.set(0)
+	straight_slider.place(x=330, y=428)
+	straight_slider.bind('<ButtonPress-1>', lambda _event: _straight_hold(True))
+	straight_slider.bind('<ButtonRelease-1>', lambda _event: _straight_hold(False))
+	straight_slider_widget = straight_slider
+	straight_value_label_widget = straight_value
 
 	# Three columns stay left of the camera pad (x=330).
 	col = (20, 112, 204)

@@ -158,6 +158,8 @@ DEFAULT_TILT_OFFSET = 0
 servo_offset = [0] * SERVO_CALIB_COUNT
 # (min, max) physical pulses. Defaults match the limits above until a file says otherwise.
 servo_stop = list(default_servo_stops())
+# Positive: left step longer in the travel direction, nose yaws right on the way forward.
+straight_trim = 0
 pan_offset = DEFAULT_PAN_OFFSET
 tilt_offset = DEFAULT_TILT_OFFSET
 
@@ -238,6 +240,7 @@ def save_head_offsets():
         'tilt': int(tilt_offset),
         'min': [int(servo_stop[channel][0]) for channel in range(SERVO_CALIB_COUNT)],
         'max': [int(servo_stop[channel][1]) for channel in range(SERVO_CALIB_COUNT)],
+        'straight': int(straight_trim),
     }
     temporary = HEAD_OFFSET_PATH + '.tmp'
     with open(temporary, 'w', encoding='utf-8') as handle:
@@ -274,9 +277,10 @@ def load_head_offsets():
     restart does not rewrite a calibration that was saved before stops existed.
     A broken stop list is ignored and the offsets stay.
     """
-    global servo_offset, servo_stop
+    global servo_offset, servo_stop, straight_trim
     _apply_default_offsets()
     servo_stop = list(default_servo_stops())
+    straight_trim = 0
     try:
         with open(HEAD_OFFSET_PATH, 'r', encoding='utf-8') as handle:
             payload = json.load(handle)
@@ -307,9 +311,24 @@ def load_head_offsets():
         print(f"[head] stop lists ignored, offsets kept: {error}")
     for channel in range(SERVO_CALIB_COUNT):
         servo_offset[channel] = _clamp_offset(channel, servo_offset[channel])
+    try:
+        if payload.get('straight') is not None:
+            straight_trim = int(payload['straight'])
+            straight_trim = max(-STRAIGHT_TRIM_LIMIT, min(STRAIGHT_TRIM_LIMIT, straight_trim))
+    except (TypeError, ValueError):
+        straight_trim = 0
     _sync_head_names()
     _sync_stop_names()
-    print(f"[head] offsets={list(servo_offset)} stops={list(servo_stop)} file={HEAD_OFFSET_PATH}")
+    print(f"[head] offsets={list(servo_offset)} straight={straight_trim} stops={list(servo_stop)} file={HEAD_OFFSET_PATH}")
+
+
+def set_straight_trim(value):
+    """Store the straight-walk bias and keep the servo calibration."""
+    global straight_trim
+    straight_trim = max(-STRAIGHT_TRIM_LIMIT, min(STRAIGHT_TRIM_LIMIT, int(value)))
+    save_head_offsets()
+    print(f"[head] straight={straight_trim}")
+    return straight_trim
 
 
 def set_servo_offsets(offsets):
@@ -463,7 +482,7 @@ def head_offset_report():
     pulses = ','.join(str(_physical_position(channel)) for channel in range(SERVO_CALIB_COUNT))
     mins = ','.join(str(int(servo_stop[channel][0])) for channel in range(SERVO_CALIB_COUNT))
     maxes = ','.join(str(int(servo_stop[channel][1])) for channel in range(SERVO_CALIB_COUNT))
-    return f'HEAD_OFFSET:{offsets},{pulses},{mins},{maxes}\n'
+    return f'HEAD_OFFSET:{offsets},{pulses},{mins},{maxes},{int(straight_trim)}\n'
 
 
 load_head_offsets()
@@ -1525,6 +1544,8 @@ def move_thread():
             # rm.pause() # Pausing the thread is now handled by the calling function.
 
             return # IMPORTANT: return here to prevent further movement or stand() from overriding    # If no movement command is active, stand still and reset the gait phase
+
+    speed_left, speed_right = apply_straight_trim(speed_left, speed_right, straight_trim)
 
     if not movement_active:
         # A stop keeps the stride. Only the first stance pulls the legs outward.

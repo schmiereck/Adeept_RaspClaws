@@ -578,6 +578,11 @@ def handle_head_offset_command(data):
                         # No reply: the typed offset must stay in the field.
                         cmd_handler.apply_servo_offset(int(channel_text), int(offset_text))
                         return True
+                if text.startswith(CMD_SET_STRAIGHT_TRIM):
+                        payload = text[len(CMD_SET_STRAIGHT_TRIM):].split()[0]
+                        report = cmd_handler.set_straight_trim(int(float(payload)))
+                        tcpCliSock.send(report.encode())
+                        return True
                 if text.startswith(CMD_SET_SERVO_STOP):
                         payload = text[len(CMD_SET_SERVO_STOP):].split()[0]
                         channel_text, low_text, high_text = payload.split(',')[:3]

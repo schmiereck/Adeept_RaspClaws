@@ -69,6 +69,10 @@ CMD_SET_HEAD_OFFSET = 'setHeadOffset:'
 CMD_APPLY_SERVO_OFFSET = 'applyOffset:'
 CMD_SET_HEAD_POS = 'setHeadPos:'
 CMD_SET_SERVO_STOP = 'setServoStop:'
+# Straight-walk trim. Positive lengthens the left step in the travel direction,
+# so the nose yaws right and a left drift shrinks. "setStraight:<int>"
+CMD_SET_STRAIGHT_TRIM = 'setStraight:'
+STRAIGHT_TRIM_LIMIT = 15
 
 # Driver envelope from RPIservo minPos/maxPos. Editable stops stay inside it.
 SERVO_CHANNEL_COUNT = 14
@@ -121,6 +125,29 @@ def normalize_servo_stop(center, low, high):
         if center > high:
             high = center
     return low, high
+
+
+def apply_straight_trim(speed_left, speed_right, trim):
+    """Bias a straight step so the nose can be steered off a drift.
+
+    Positive trim lengthens the left step in the travel direction and
+    shortens the right step. On the way forward that yaws the nose right.
+    Turns, arcs and the zigzag pieces already differ on purpose and are
+    left alone. Both sides keep the commanded direction.
+    """
+    speed_left = int(speed_left)
+    speed_right = int(speed_right)
+    trim = int(trim)
+    if speed_left != speed_right or speed_left == 0 or trim == 0:
+        return speed_left, speed_right
+    room = abs(speed_left) - 1
+    if room < 1:
+        return speed_left, speed_right
+    trim = max(-STRAIGHT_TRIM_LIMIT, min(STRAIGHT_TRIM_LIMIT, trim))
+    trim = max(-room, min(room, trim))
+    if speed_left < 0:
+        return speed_left - trim, speed_right + trim
+    return speed_left + trim, speed_right - trim
 
 # Camera stop commands
 CMD_LR_STOP = 'LRstop'  # Stop left/right pan

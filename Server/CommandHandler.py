@@ -203,6 +203,15 @@ class CommandHandler:
         with self._lock:
             move.set_head_servo(channel, position)
 
+    def set_straight_trim(self, value):
+        """Store the straight-walk bias. The servo offsets stay as they are."""
+        if not MOVE_AVAILABLE:
+            print(f"[CommandHandler] MOCK: straight trim {value}")
+            return self.head_offset_report()
+        with self._lock:
+            move.set_straight_trim(value)
+            return move.head_offset_report()
+
     def set_servo_stop(self, channel, low, high):
         """Apply one stop in memory and move that servo only if it is outside."""
         if not MOVE_AVAILABLE:
