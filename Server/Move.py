@@ -152,6 +152,9 @@ move_stu = 1
 # 12 and 13 are the camera. One Left click adds look_wiggle because
 # Left_Right_direction is 1. The file lives on the Pi and is not in git.
 HEAD_OFFSET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'head_offset.json')
+# Tracked copy of the last known-good calibration. A fresh Pi copies it once
+# when head_offset.json is missing. An existing file is never replaced.
+HEAD_OFFSET_DEFAULT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'head_offset.default.json')
 SERVO_CALIB_COUNT = SERVO_CHANNEL_COUNT
 DEFAULT_PAN_OFFSET = look_wiggle
 DEFAULT_TILT_OFFSET = 0
@@ -320,17 +323,39 @@ def _apply_calibration_payload(payload):
     _sync_stop_names()
 
 
-def load_head_offsets():
-    """Load servo offsets from the Pi. A missing file gets the one-click pan default.
+def _seed_missing_head_offsets():
+    """Copy the tracked backup when this machine has no calibration file yet."""
+    if os.path.exists(HEAD_OFFSET_PATH):
+        return False
+    try:
+        with open(HEAD_OFFSET_DEFAULT_PATH, 'rb') as source:
+            data = source.read()
+        temporary = HEAD_OFFSET_PATH + '.tmp'
+        with open(temporary, 'wb') as handle:
+            handle.write(data)
+        os.replace(temporary, HEAD_OFFSET_PATH)
+    except OSError as error:
+        print(f"[head] default calibration was not copied: {error}")
+        return False
+    print(f"[head] created {HEAD_OFFSET_PATH} from the default backup")
+    return True
 
-    Stops are optional. A file that only has offsets is left untouched, so a
-    restart does not rewrite a calibration that was saved before stops existed.
-    A broken stop list is ignored and the offsets stay.
+
+def load_head_offsets():
+    """Load servo offsets from the Pi.
+
+    A missing file is filled once from head_offset.default.json. If that
+    backup is also missing, the old pan default is written. An existing file
+    is never replaced by the backup. Stops are optional. A file that only has
+    offsets is left untouched, so a restart does not rewrite a calibration
+    that was saved before stops existed. A broken stop list is ignored and
+    the offsets stay.
     """
     global servo_offset, servo_stop, straight_trim
     _apply_default_offsets()
     servo_stop = list(default_servo_stops())
     straight_trim = 0
+    _seed_missing_head_offsets()
     try:
         with open(HEAD_OFFSET_PATH, 'r', encoding='utf-8') as handle:
             payload = json.load(handle)
