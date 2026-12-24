@@ -7,6 +7,7 @@ import time
 import math
 import threading
 import RPIservo
+import gyro
 import sys
 import os
 import json
@@ -704,6 +705,8 @@ if MPU6050_AVAILABLE:
     try:
         i2c = busio.I2C(board.SCL, board.SDA)
         sensor = adafruit_mpu6050.MPU6050(i2c)
+        # 21 Hz filter in the sensor, fitting the 50 values a second in gyro.py
+        sensor.filter_bandwidth = adafruit_mpu6050.Bandwidth.BAND_21_HZ
         mpu6050_connection = 1
     except (ValueError, RuntimeError):
         mpu6050_connection = 0
@@ -711,6 +714,14 @@ if MPU6050_AVAILABLE:
 else:
     mpu6050_connection = 0
     sensor = None
+
+gyro_reader = gyro.GyroReader(lambda: sensor.gyro) if mpu6050_connection else None
+
+
+def start_gyro():
+    """Read the gyro in the background. Works without servos, may be called again."""
+    if gyro_reader is not None:
+        gyro_reader.start()
 
 """
 change these two variable to adjuest the steady status.
@@ -831,7 +842,8 @@ def get_mpu6050_data():
     Get formatted string of MPU6050 sensor data (gyro + accelerometer).
 
     Returns:
-        String with MPU data (e.g., "G:1.2,0.5,0.1 A:0.15,0.08,9.81")
+        String with MPU data, rates in degrees per second (see gyro.format_line), e.g.
+        "G:1.2,0.5,0.1 A:0.15,0.08,9.81 Y:93.10,512.300,1; V:10,0.1,0.2,8.5,9.1;"
         Or "MPU:N/A" if sensor not connected
     """
     global mpu6050_connection
@@ -840,14 +852,14 @@ def get_mpu6050_data():
         return "MPU:N/A"
 
     try:
-        # Get accelerometer data (in m/s²)
-        accel_x, accel_y, accel_z = sensor.acceleration
-
-        # Get gyroscope data (in degrees/sec)
-        gyro_x, gyro_y, gyro_z = sensor.gyro
-
-        # Format: "G:x,y,z A:x,y,z"
-        return f"G:{gyro_x:.2f},{gyro_y:.2f},{gyro_z:.2f} A:{accel_x:.2f},{accel_y:.2f},{accel_z:.2f}"
+        start_gyro()
+        values = gyro_reader.read()
+        if values is None:      # just started: give it a moment
+            time.sleep(0.1)
+            values = gyro_reader.read()
+        if values is None:
+            return "MPU:ERROR"
+        return gyro.format_line(values, sensor.acceleration)
     except Exception as e:
         print(f"⚠ Error reading MPU6050: {e}")
         return "MPU:ERROR"

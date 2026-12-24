@@ -297,6 +297,12 @@ def info_get():
 
 
 
+def info_line():
+    """One status line: CPU, RAM, battery | servo positions | gyro."""
+    return (STATUS_INFO_PREFIX + get_cpu_tempfunc() + ' ' + get_cpu_use() + ' ' + get_ram_info() + ' ' + get_battery_voltage()
+            + ' | ' + move.get_servo_positions_info() + ' | ' + move.get_mpu6050_data() + '\n')
+
+
 def info_send_client():
     # Use the existing tcpCliSock connection instead of creating a new one
 
@@ -328,11 +334,7 @@ def info_send_client():
             print("✓ Sent SmoothCam status: INACTIVE")
 
         # Send first INFO message immediately
-        battery_voltage = get_battery_voltage()
-        servo_positions = move.get_servo_positions_info()
-        mpu_data = move.get_mpu6050_data()
-        info_data = STATUS_INFO_PREFIX + get_cpu_tempfunc() + ' ' + get_cpu_use() + ' ' + get_ram_info() + ' ' + battery_voltage + ' | ' + servo_positions + ' | ' + mpu_data + '\n'
-        tcpCliSock.send(info_data.encode())
+        tcpCliSock.send(info_line().encode())
         print("✓ Sent initial INFO data")
 
     except Exception as e:
@@ -358,7 +360,9 @@ def info_send_client():
             success_count += 1
             print(f"✅ VIDEO_READY {i+1}/10")
             sys.stdout.flush()
-            time.sleep(1.0)
+            for _ in range(5):          # status lines right from the start, not only after these 10 s
+                time.sleep(0.2)
+                tcpCliSock.send(info_line().encode())
         except Exception as e:
             # Silently exit if socket is closed (client disconnected)
             if "Bad file descriptor" in str(e) or "Broken pipe" in str(e):
@@ -375,14 +379,7 @@ def info_send_client():
     # Then continue with regular info sending
     while 1:
         try:
-            battery_voltage = get_battery_voltage()
-            servo_positions = move.get_servo_positions_info()
-
-            # Get MPU6050 data (gyro/accelerometer)
-            mpu_data = move.get_mpu6050_data()
-
-            info_data = STATUS_INFO_PREFIX + get_cpu_tempfunc() + ' ' + get_cpu_use() + ' ' + get_ram_info() + ' ' + battery_voltage + ' | ' + servo_positions + ' | ' + mpu_data + '\n'
-            tcpCliSock.send(info_data.encode())
+            tcpCliSock.send(info_line().encode())
             time.sleep(0.2)  # 200ms update interval for better servo analysis
         except Exception as e:
             # Silently exit if socket is closed (client disconnected)
@@ -905,6 +902,7 @@ if __name__ == '__main__':
         switch.switchSetup()
         switch.set_all_switch_off()
         move.init_all()
+        move.start_gyro()       # standing still after the start gives the zero point
 
         HOST = ''
         PORT = 10223

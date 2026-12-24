@@ -1056,7 +1056,8 @@ def parse_mpu_data(mpu_string):
 	"""
 	Parse MPU6050 data string and update global variables + canvas display.
 
-	Format: "G:x,y,z A:x,y,z" or "MPU:N/A" or "MPU:ERROR"
+	Format: "G:x,y,z A:x,y,z ..." or "MPU:N/A" or "MPU:ERROR"
+	G in °/s (Server/gyro.py). What follows after A is not shown here.
 
 	Args:
 		mpu_string: String from server with MPU data
@@ -1128,8 +1129,8 @@ def update_mpu_canvas():
 			return
 
 		# Scale gyro values to canvas coordinates
-		# Gyro range: typically ±250°/s, we map to ±max_range pixels
-		gyro_scale = max_range / 250.0
+		# Rates in °/s. Walking wobbles by about ±5 to 20°/s, so ±50°/s fill the circle
+		gyro_scale = max_range / 50.0
 		gyro_x_pos = int(GYRO_Y * gyro_scale)  # Gyro Y → Canvas X (pitch)
 		gyro_y_pos = int(-GYRO_X * gyro_scale)  # Gyro X → Canvas Y (roll, inverted)
 
@@ -1381,7 +1382,7 @@ def _feed_gait_calib(text):
 			gyro_x, gyro_y, _gyro_z = (float(value) for value in gyro_part[2:].split(','))
 		except ValueError:
 			continue
-		sink.gyro(now, gyro_x, gyro_y)
+		sink.gyro(now, gyro_x, gyro_y, gait_calib.parse_spread(line[marker:]))
 
 
 # ==================== Connection Thread ====================

@@ -1,4 +1,5 @@
 """Decisions of the gait-height search, without a robot or a GUI."""
+import math
 import os
 import sys
 import unittest
@@ -20,6 +21,39 @@ class ScoreTests(unittest.TestCase):
         wobble = [(index * 0.25, 4 + (index % 2), -3) for index in range(20)]
         self.assertAlmostEqual(gc.score_rows(steady), 0.0)
         self.assertGreater(gc.score_rows(wobble), 0.2)
+
+
+class SpreadTests(unittest.TestCase):
+    """The robot sums up 50 values a second. The score must mean the same as before."""
+
+    def setUp(self):
+        rate = [(4 + 6 * math.sin(i * 0.7), -3 + 2 * math.cos(i * 1.1)) for i in range(500)]
+        self.single = [(i / 50, x, y) for i, (x, y) in enumerate(rate)]
+        self.rows = []
+        for start in range(0, 500, 10):
+            xs, ys = zip(*rate[start:start + 10])
+            mean_x, mean_y = sum(xs) / 10, sum(ys) / 10
+            var_x = sum((x - mean_x) ** 2 for x in xs) / 10
+            var_y = sum((y - mean_y) ** 2 for y in ys) / 10
+            self.rows.append((start / 50, xs[-1], ys[-1], (10, mean_x, mean_y, var_x, var_y)))
+
+    def test_same_score_as_from_every_single_value(self):
+        self.assertAlmostEqual(gc.score_rows(self.rows), gc.score_rows(self.single), places=9)
+
+    def test_old_robot_or_mixed_rows_use_the_single_values(self):
+        plain = [row[:3] for row in self.rows]
+        self.assertEqual(gc.score_rows([row[:3] + (None,) for row in self.rows]), gc.score_rows(plain))
+        self.assertEqual(gc.score_rows(self.rows[:-1] + [self.rows[-1][:3] + (None,)]), gc.score_rows(plain))
+
+    def test_too_few_lines(self):
+        self.assertIsNone(gc.score_rows(self.rows[:7]))
+
+    def test_parse(self):
+        line = 'G:1.00,2.00,3.00 A:0.00,0.00,9.81 Y:93.10,512.300,1; V:10,0.100,-0.200,8.500,9.100;'
+        self.assertEqual(gc.parse_spread(line), (10, 0.1, -0.2, 8.5, 9.1))
+        for cut in range(1, 30):
+            self.assertIsNone(gc.parse_spread(line[:-cut]))
+        self.assertIsNone(gc.parse_spread('G:1.00,2.00,3.00 A:0.00,0.00,9.81'))
 
 
 class SearchTests(unittest.TestCase):

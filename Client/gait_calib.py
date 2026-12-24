@@ -6,6 +6,7 @@ A candidate replaces the current best only when its gyro score is clearly
 lower. The winner is stored only if a repeat still beats a second baseline.
 Horizontal leg offsets and the camera offsets are never changed.
 """
+import re
 import threading
 import time
 
@@ -37,6 +38,11 @@ TAIL_S = 0.2
 PAUSE_S = 2.2
 COMMAND_GAP_S = 0.12
 
+# Newer robots add means and variances of the last 0.2 s to each status line,
+# taken from 50 values a second (Server/gyro.py). The semicolon marks a number
+# that arrived completely.
+_SPREAD = re.compile(r'V:(\d+),(-?[\d.]+),(-?[\d.]+),([\d.]+),([\d.]+);')
+
 
 class CalibAborted(Exception):
     """The user stopped the search. Heights must be put back."""
@@ -63,14 +69,38 @@ def rms(values):
     return (sum((value - mean) ** 2 for value in values) / len(values)) ** 0.5
 
 
+def parse_spread(text):
+    """(count, mean x, mean y, variance x, variance y) of a status line, None from an older robot."""
+    found = _SPREAD.search(text)
+    if found is None:
+        return None
+    try:
+        spread = (int(found.group(1)),) + tuple(float(value) for value in found.groups()[1:])
+    except ValueError:
+        return None
+    return spread if spread[0] > 0 else None
+
+
+def _pooled_rms(spreads, axis):
+    """RMS around the common mean of all values behind the spreads. axis 0 is x, 1 is y."""
+    total = sum(spread[0] for spread in spreads)
+    mean = sum(spread[0] * spread[1 + axis] for spread in spreads) / total
+    return (sum(spread[0] * (spread[3 + axis] + (spread[1 + axis] - mean) ** 2) for spread in spreads) / total) ** 0.5
+
+
 def score_rows(rows):
     """RMS of gyro X plus RMS of gyro Y. None when the walk has too few samples.
 
-    rows are (time, gyro_x, gyro_y). The mean is removed, so a steady bias
-    does not count as wobble.
+    rows are (time, gyro_x, gyro_y) or (time, gyro_x, gyro_y, spread). With a
+    spread in every row all values the robot took count, not only the one per
+    status line; the score means the same but is less noisy. The mean is
+    removed, so a steady bias does not count as wobble.
     """
     if len(rows) < MIN_SAMPLES:
         return None
+    spreads = [row[3] for row in rows if len(row) > 3 and row[3] is not None]
+    if len(spreads) == len(rows):
+        return _pooled_rms(spreads, 0) + _pooled_rms(spreads, 1)
     roll = rms([row[1] for row in rows])
     pitch = rms([row[2] for row in rows])
     return roll + pitch
@@ -97,9 +127,9 @@ class StreamSink:
         self._event = threading.Event()
         self._lock = threading.Lock()
 
-    def gyro(self, stamp, gyro_x, gyro_y):
+    def gyro(self, stamp, gyro_x, gyro_y, spread=None):
         with self._lock:
-            self._samples.append((stamp, gyro_x, gyro_y))
+            self._samples.append((stamp, gyro_x, gyro_y, spread))
             if len(self._samples) > 4000:
                 del self._samples[:1000]
 
