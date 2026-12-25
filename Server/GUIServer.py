@@ -18,6 +18,7 @@ import ast
 # Add parent directory to path to import protocol module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from protocol import *
+from command_split import split_commands
 step_set = 1
 
 # ==================== Shutdown Handler ====================
@@ -717,8 +718,12 @@ def run():
                                 break  # Exit loop to wait for new connection
                         data = raw.decode()
 
-                        # Process the command using the dispatcher
-                        process_client_command(data)
+                        # Two commands can arrive in one packet ("DSright"): run each of them
+                        commands, unknown = split_commands(data)
+                        for command in commands:
+                                process_client_command(command)
+                        if unknown:
+                                print(f"[GUIServer] Ignored unknown text: {unknown}")
 
                         print(data)
                         time.sleep(0.01)  # 10ms sleep to reduce CPU load (100 updates/sec is sufficient)
